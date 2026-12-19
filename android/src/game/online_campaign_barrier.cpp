@@ -4,7 +4,9 @@
 #include "character_runtime.h"
 
 #ifndef XBE_RELEASE
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +18,7 @@ X86_EXTERN_FUNC(__imp__sub_000C3E34);
 X86_EXTERN_FUNC(__imp__sub_00246015);
 X86_EXTERN_FUNC(__imp__sub_00246296);
 extern bool DarkwatchOnlineCampaignTriggerContext(const X86Context&, const uint8_t*);
+extern void DarkwatchOnlineNoteTrigger(uint32_t trigger);
 extern void DarkwatchOnlineStoryTick(const X86Context&, uint8_t*);
 extern void DarkwatchOnlineStoryReset();
 
@@ -83,6 +86,38 @@ uint32_t PlayerObject(const uint8_t* base, bool local) {
         }
     }
     return 0;
+}
+// android: the HUD gathers teammates by the category mask at +90 (bit 3, tested by 137D3; the marker loop
+// DE891 lists categories 3 and 4 and DDD4C needs bit 3). Local co-op players carry it; the LAN remote player did
+// not, so it read as an enemy and got no cross. Copy bit 3 from the local player to the remote one, only when both
+// are the same kind of object, and log both masks so the next pass can see what each carries.
+void TagRemoteTeammate(uint8_t* base) {
+    static auto checked = Clock::time_point{};
+    static unsigned logged = 0;
+    const auto now = Clock::now();
+    if (now - checked < std::chrono::milliseconds(500)) return;
+    checked = now;
+    const uint32_t mine = PlayerObject(base, true), theirs = PlayerObject(base, false);
+    if (!mine || !theirs) {
+        static unsigned missing = 0;
+        if (missing++ < 4) DarkwatchOnlineEventRecord("campaign-teammate-noplayer", mine, theirs, Word(base, load.game + 0x44));
+        return;
+    }
+    const uint32_t pairs[2][2]{{mine, theirs}, {Word(base, mine + 0x68), Word(base, theirs + 0x68)}};
+    for (unsigned k = 0; k < 2; ++k) {
+        const auto local = pairs[k][0], remote = pairs[k][1];
+        if (!Span(base, local, 0x98) || !Span(base, remote, 0x98)) continue;
+        const uint32_t lo = Word(base, local + 0x90), hi = Word(base, local + 0x94);
+        const uint32_t rlo = Word(base, remote + 0x90), rhi = Word(base, remote + 0x94);
+        if (logged < 4) {
+            ++logged;
+            DarkwatchOnlineEventRecord(k ? "campaign-teammate-mask-actor" : "campaign-teammate-mask-object", lo, rlo, Word(base, local) == Word(base, remote));
+        }
+        if (Word(base, local) != Word(base, remote) || !(lo & 8) || (rlo & 8)) continue;
+        Put(base, remote + 0x90, rlo | 8);
+        DarkwatchOnlineEventRecord("campaign-teammate-tagged", remote, rlo, rlo | 8);
+        (void)hi; (void)rhi;
+    }
 }
 [[noreturn]] void Failed(uint32_t reason) {
     DarkwatchOnlineEventRecord("campaign-load-barrier-failed", reason, load.generation, load.received | (load.acknowledged << 1));
@@ -165,6 +200,7 @@ X86_FUNC(sub_##entry) { \
             DarkwatchOnlineEventRecord("campaign-trigger-wait", ctx.ecx, table, held); \
         ctx.esp += 4; return; \
     } \
+    DarkwatchOnlineNoteTrigger(ctx.ecx); \
     __imp__sub_##entry(ctx, base); \
 }
 CAMPAIGN_TRIGGER(00246015, 0x4428EC)
@@ -178,6 +214,7 @@ void DarkwatchOnlineCampaignLoadTick(const X86Context& ctx, uint8_t* base) {
         if (!load.agreed) DarkwatchOnlineEventRecord("campaign-load-agreed", load.generation,
             uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - load.started).count()), PlayerObject(base, false));
         load.agreed = true;
+        TagRemoteTeammate(base);
         DarkwatchOnlineStoryTick(ctx, base);
         return;
     }
@@ -231,5 +268,35 @@ X86_FUNC(sub_000C3E34) {
     // Native network components publish only after the loader returns to the frame loop.
     load.started = Clock::now();
     load.sent = load.started - std::chrono::seconds(1);
+}
+// android: DDD4C is the HUD's teammate test. Its caller DE812 turns the reticle green for a teammate, and the
+// marker loop DE891 draws the green cross over one. With one local player (a LAN campaign) DDD4C only
+// accepts targets carrying the local co-op teammate category, so the remote player read as an enemy and got no
+// cross. Once both loads agree, accept the remote player's object or actor as a teammate.
+X86_EXTERN_FUNC(__imp__sub_000DDD4C);
+X86_FUNC(sub_000DDD4C) {
+    const uint32_t target = Word(base, uint64_t(ctx.esp) + 4);
+    __imp__sub_000DDD4C(ctx, base);
+    if ((ctx.eax & 0xFF) || !target || !load.loaded || !load.agreed) return;
+    static auto checked = Clock::time_point{};
+    static uint32_t object = 0, actor = 0;
+    const auto now = Clock::now();
+    if (now - checked > std::chrono::milliseconds(250)) {
+        checked = now;
+        object = PlayerObject(base, false);
+        actor = object ? Word(base, object + 0x68) : 0;
+    }
+    if (object && (target == object || target == actor)) {
+        static bool noted = false;
+        if (!noted) { noted = true; DarkwatchOnlineEventRecord("campaign-teammate-hud", target, object, actor); }
+        ctx.eax = (ctx.eax & ~0xFFu) | 1;
+        return;
+    }
+    static uint32_t seen[8]{};
+    static unsigned seen_count = 0;
+    if (seen_count < 8 && std::find(std::begin(seen), std::end(seen), target) == std::end(seen)) {
+        seen[seen_count++] = target;
+        DarkwatchOnlineEventRecord("campaign-teammate-miss", target, Word(base, target), object | (actor == Word(base, uint64_t(target) + 0x68) ? 1u << 31 : 0));
+    }
 }
 #endif

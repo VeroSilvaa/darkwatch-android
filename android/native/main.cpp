@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <vector>
 #include <thread>
 
 #include <imgui.h>
@@ -367,6 +368,74 @@ void Dispatch(const SDL_Event& e) {
 
 }  // namespace
 
+
+// android: a native crash used to kill the process without a line in the log (the LAN client died
+// mid-campaign that way). Write the signal, fault address, pc/lr and a short unwind to crash.txt beside the logs,
+// with library offsets to look up in the unstripped libmain.so.
+#include <csignal>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <unwind.h>
+namespace {
+int g_crash_fd = -1;
+void CrashWrite(const char* text) { if (g_crash_fd >= 0) (void)!write(g_crash_fd, text, std::strlen(text)); }
+void CrashAddress(const char* label, uintptr_t pc) {
+    Dl_info info{};
+    char line[320];
+    if (pc && dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fbase)
+        std::snprintf(line, sizeof line, "%s %016lx %s+0x%lx %s\n", label, (unsigned long)pc,
+                      info.dli_fname ? std::strrchr(info.dli_fname, '/') ? std::strrchr(info.dli_fname, '/') + 1 : info.dli_fname : "?",
+                      (unsigned long)(pc - uintptr_t(info.dli_fbase)), info.dli_sname ? info.dli_sname : "");
+    else std::snprintf(line, sizeof line, "%s %016lx\n", label, (unsigned long)pc);
+    CrashWrite(line);
+}
+_Unwind_Reason_Code CrashFrame(_Unwind_Context* context, void* arg) {
+    auto* depth = static_cast<int*>(arg);
+    if ((*depth)++ >= 40) return _URC_END_OF_STACK;
+    CrashAddress("  frame", _Unwind_GetIP(context));
+    return _URC_NO_REASON;
+}
+void CrashHandler(int sig, siginfo_t* info, void* raw) {
+    static volatile sig_atomic_t entered = 0;
+    if (!entered) {
+        entered = 1;
+        char line[200];
+        char name[16] = {};
+        pthread_getname_np(pthread_self(), name, sizeof name);
+        std::snprintf(line, sizeof line, "signal %d code %d fault %016lx thread '%s'\n", sig, info ? info->si_code : 0,
+                      (unsigned long)(info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0), name);
+        CrashWrite(line);
+#if defined(__aarch64__)
+        const auto* uc = static_cast<ucontext_t*>(raw);
+        CrashAddress("pc", uc->uc_mcontext.pc);
+        CrashAddress("lr", uc->uc_mcontext.regs[30]);
+#endif
+        int depth = 0;
+        _Unwind_Backtrace(CrashFrame, &depth);
+        if (g_crash_fd >= 0) fsync(g_crash_fd);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+void InstallCrashLog(const std::string& dir) {
+    g_crash_fd = open((dir + "/crash.txt").c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (g_crash_fd < 0) return;
+    char line[96];
+    std::snprintf(line, sizeof line, "--- session start pid %d\n", int(getpid()));
+    CrashWrite(line);
+    static std::vector<char> stack(256 * 1024);
+    stack_t alt{}; alt.ss_sp = stack.data(); alt.ss_size = stack.size();
+    sigaltstack(&alt, nullptr);
+    struct sigaction action{};
+    action.sa_sigaction = CrashHandler;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &action, nullptr);
+}
+} // namespace
+
 int main(int, char**) {
     LogToLogcat();
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
@@ -385,6 +454,7 @@ int main(int, char**) {
     setenv("XBE_SESSION_LOG", "1", 1);
     pthread_setname_np(pthread_self(), "sdl main");
     logx::Init(darkwatch::lan::LogDir().string(), app::kGame.log);
+    InstallCrashLog(darkwatch::lan::LogDir().string());
     perf::Start();
     app::Load();
     // a join address is only asked for in the COOPERATIVE LAN window: never one left from another run

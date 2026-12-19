@@ -28,6 +28,7 @@ void WindowPixels(int& w, int& h);
 namespace shot {
 // a copy of the game's frame, RGBA or BGRA 8 bits, to encode as a PNG off the render thread
 void Save(std::vector<uint8_t> pixels, uint32_t w, uint32_t h, bool bgra, float aspect);
+bool TakeRequest();
 }  // namespace shot
 
 namespace perf {

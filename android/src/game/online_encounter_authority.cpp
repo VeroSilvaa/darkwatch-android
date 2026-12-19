@@ -27,7 +27,11 @@ bool Name(const uint8_t* base, uint32_t token, const char* text) {
     const auto size = uint32_t(std::strlen(text) + 1);
     return token && Span(base, uint64_t(token) + 2, size) && !std::memcmp(base + token + 2, text, size);
 }
+// android: the client used to wait for the host's copies of the battle car enemies, but they never arrive over
+// the network (the client saw none): the client spawns its own, and enemy deaths are synced by name instead
+constexpr bool kClientAwaitsHostEnemies = false;
 uint32_t ClientHostOwner(const X86Context& ctx, uint8_t* base) {
+    if (!kClientAwaitsHostEnemies) return 0;
     uint32_t game = 0, session = 0, local = 0, remote = 0;
     if (!DarkwatchOnlineCampaignLoadContext(ctx, base, game, session, local, remote) ||
         Word(base, uint64_t(Word(base, 0x4ACFBC)) + 8) != 5 ||

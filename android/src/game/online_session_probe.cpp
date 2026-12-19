@@ -9,15 +9,18 @@
 #include "online_characters.h"
 #include "lan_mode.h"
 #include "core/log.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 X86_EXTERN_FUNC(__imp__sub_000CD3F8);
 X86_EXTERN_FUNC(__imp__sub_001A7390);
@@ -83,10 +86,12 @@ struct Probe {
     std::atomic<uint32_t> lan{0};
     Clock::time_point started{}, changed{}, query{}, sampled{};
     Clock::time_point movie_sampled{}, actors_sampled{}, wait_sampled{};
-    uint32_t wait_pending = 0; unsigned wait_stuck = 0;
+    uint32_t wait_pending = 0, wait_named = 0; unsigned wait_stuck = 0;
     std::mutex mutex;
     std::string discovered;
     std::atomic<bool> start_requested{false}, lobby_ready{false}, had_peer{false}, peer_lost{false};
+    // the session ended under a running level (not by this player's own quit): leave the level for the menu
+    std::atomic<bool> quit_game{false}, quitting{false};
     std::string local_name, peer_name;  // android: the profile names shown in the LAN window, under mutex
     Clock::time_point names_sampled{};
 };
@@ -198,6 +203,8 @@ uint32_t g_manager_driven = 0;
 bool g_manager_drive = false;
 void Record(const char* event, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
     std::lock_guard lock(probe.mutex);
+    // android: no LAN session (local co-op): no trace file is open, and fprintf on null aborted the game
+    if (!probe.log) return;
     if (probe.records++ >= (probe.campaign ? 32768u : 256u)) return;
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - probe.started).count();
     std::fprintf(probe.log, "{\"ms\":%lld,\"role\":%d,\"event\":\"%s\",\"a\":%u,\"b\":%u,\"c\":%u}\n",
@@ -207,7 +214,10 @@ void Record(const char* event, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
 void Phase(int phase) {
     if (phase == 7) probe.failed = true;
     // android: the session ends after both were in: tell this player the other is gone
-    if (phase >= 7 && probe.had_peer.exchange(false)) probe.peer_lost = true;
+    if (phase >= 7 && probe.had_peer.exchange(false)) {
+        probe.peer_lost = true;
+        if (probe.loading.load()) probe.quit_game = true;
+    }
     if (phase >= 7) darkwatch::lan::Advertise(false);  // the lobby is over
     probe.phase = phase; probe.changed = Clock::now();
 }
@@ -289,6 +299,127 @@ void ObserveActor(const uint8_t* base, uint32_t actor, unsigned kind, unsigned i
         Word(base, uint64_t(actor) + 0x30), Word(base, uint64_t(actor) + 0x34), Word(base, uint64_t(actor) + 0x38));
     std::fflush(probe.log);
 }
+// android: the sound manager streams the level's weapon/voice banks from one load-ordered pack (the CacheFile
+// at [4B39B0]): each open (vtable 43A2D4) reads the next 0x120-byte entry header and 1D4BEF fails it (op+120 = 3)
+// when the name there is not the one asked for. A LAN campaign asks for its banks in another order than the
+// pack was built for (CROSSBOW where the pack holds REAPER), and the file scheduler keeps that failed op
+// current forever. Find the asked entry among the blocks still loaded and move the cache there, so the
+// scheduler's next pass reissues the read and it matches.
+// android: each bank took ~5 s on a LAN load; trace every change of the file op and the bank readers
+void TraceBankLoad(const uint8_t* base) {
+    static uint32_t last[6] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+    static unsigned traced = 0;
+    if (traced > 600) return;
+    const auto op = Word(base, 0x4B39BC), stream = Word(base, 0x4B4F80), pending = stream ? Word(base, uint64_t(stream) + 0x20) : 0;
+    const uint32_t now[6] = {
+        op, op && Span(base, op, 0x248) ? Word(base, op + 0x120) | uint32_t(base[op + 0x10]) << 8 : ~0u,
+        pending, pending && Span(base, pending, 0xA4) ? Word(base, uint64_t(pending) + 8) : ~0u,
+        pending && Span(base, pending, 0xA4) ? Word(base, uint64_t(pending) + 0x2C) | Word(base, uint64_t(pending) + 0x68) << 8 : ~0u,
+        uint32_t(base[0x4B39E4]) | uint32_t(base[0x4B39C0]) << 8 | (Word(base, 0x4B39D4) ? 1u << 16 : 0) | (Word(base, 0x4B39C4) ? 1u << 17 : 0) |
+            (Word(base, 0x4B39CC) ? 1u << 18 : 0) | (Word(base, 0x4B39DC) ? 1u << 19 : 0)};
+    if (std::memcmp(now, last, sizeof now)) {
+        std::memcpy(last, now, sizeof now); ++traced;
+        Record("bank-trace-op", now[0], now[1], now[5]);
+        Record("bank-trace-request", now[2], now[3], now[4]);
+    }
+}
+
+template<class Invoke> void RecoverCacheOrder(Invoke& invoke, uint8_t* base) {
+    TraceBankLoad(base);
+    const auto op = Word(base, 0x4B39BC), cache = Word(base, 0x4B39B0);
+    if (!op || !cache || base[0x4B39E4] || !Span(base, op, 0x248) || !Span(base, cache, 0x40) ||
+        Word(base, op) != 0x43A2D4 || Word(base, op + 0x120) != 3 || Word(base, cache + 0x28) || base[cache + 0x3C])
+        return;
+    const uint32_t size = Word(base, cache), block = Word(base, cache + 8), loaded = Word(base, cache + 0xC),
+                   blocks = Word(base, cache + 0x10), table = Word(base, cache + 0x14), pos = Word(base, cache + 4);
+    if (!size || !block || !blocks || blocks > 4096 || loaded > blocks || !Span(base, table, blocks * 4)) return;
+    char want[0x100] = {};
+    std::memcpy(want, base + op + 0x14, sizeof want - 1);
+    const size_t want_len = std::strlen(want);
+    if (!want_len || want_len > 0xF0) return;
+    // map each loaded block once (a per-byte Span over a 1 MiB block cost ~5 s per bank)
+    std::vector<const uint8_t*> mapped(blocks, nullptr);
+    for (uint32_t i = 0; i < loaded; ++i) {
+        const auto at = Word(base, table + i * 4);
+        if (at && Span(base, at, block)) mapped[i] = base + at;
+    }
+    auto chunk = [&](uint32_t off) -> const uint8_t* {
+        const uint32_t index = off / block;
+        return off < size && index < loaded ? mapped[index] : nullptr;
+    };
+    auto byte = [&](uint32_t off) -> int { const auto c = chunk(off); return c ? c[off % block] : -1; };
+    auto matches = [&](uint32_t off) {
+        for (size_t i = 0; i <= want_len; ++i) {
+            const int c = byte(off + uint32_t(i));
+            if (c < 0) return false;
+            const int w = i < want_len ? uint8_t(want[i]) : 0;
+            if (std::tolower(c) != std::tolower(w)) return false;
+        }
+        return off + 0x120 <= size;
+    };
+    // scan [from, to) block by block with memchr on the first letter, either case
+    auto scan = [&](uint64_t from, uint64_t to) -> uint32_t {
+        const int lo = std::tolower(uint8_t(want[0])), up = std::toupper(uint8_t(want[0]));
+        for (uint64_t off = from; off < to;) {
+            const auto c = chunk(uint32_t(off));
+            const uint64_t block_end = std::min<uint64_t>((off / block + 1) * block, to);
+            if (!c) { off = block_end; continue; }
+            const auto* start = c + off % block;
+            const size_t span = size_t(block_end - off);
+            for (size_t i = 0; i < span; ++i) {
+                const auto* hit = static_cast<const uint8_t*>(std::memchr(start + i, lo, span - i));
+                const auto* hit_up = lo == up ? nullptr : static_cast<const uint8_t*>(std::memchr(start + i, up, span - i));
+                if (!hit || (hit_up && hit_up < hit)) hit = hit_up;
+                if (!hit) break;
+                const uint32_t at = uint32_t(off + (hit - start));
+                if (matches(at)) return at;
+                i = size_t(hit - start);
+            }
+            off = block_end;
+        }
+        return ~0u;
+    };
+    // forward first: entries the LAN load skips stay behind; then whatever is still loaded behind
+    uint32_t found = size >= 0x120 ? scan(uint64_t(pos) + 1, uint64_t(size) - 0x120 + 1) : ~0u;
+    if (found == ~0u) found = scan(0, pos);
+    if (found == ~0u) {
+        // not in this pack at all (CROSSBOW is in none of the level packs; the campaign opens it straight from
+        // the mounted archive): give back the header the failed read consumed, so the entry there still
+        // matches when it is asked for, and open this one the way 1D2F76 does without an ordered pack
+        // (vt+18 = 1D4B21, then dequeue from queue 2 at 4B39D4 and mark the op done)
+        const auto queue = 0x4B39D4u;
+        if (Word(base, queue) != op || Word(base, 0x4B39AC)) {
+            static unsigned refused = 0;
+            if (refused++ < 4) LOGI("lan: cache reorder: %s not in the pack; queue head %08X, device %08X: left alone",
+                                    want, Word(base, queue), Word(base, 0x4B39AC));
+            return;
+        }
+        bool rewound = false;
+        if (pos >= 0x120 && Word(base, cache + 0x24) == 0x120) {
+            char got[0x100] = {};
+            std::memcpy(got, base + op + 0x124, sizeof got - 1);
+            const size_t got_len = std::strlen(got);
+            bool same = got_len && got_len < 0xF0;
+            for (size_t i = 0; same && i <= got_len; ++i) same = byte(pos - 0x120 + uint32_t(i)) == (i < got_len ? uint8_t(got[i]) : 0);
+            if (same) { Put(base, cache + 4, pos - 0x120); rewound = true; }
+        }
+        invoke(0x1D4B21, op);
+        invoke(0x1D2E6A, queue);
+        base[op + 0x10] = 1;
+        Put(base, 0x4B39BC, 0);
+        LOGI("lan: cache reorder: %s not in the pack; opened directly (handle %08X), pack %s to %08X", want,
+             Word(base, op + 0x11C), rewound ? "rewound" : "left", Word(base, cache + 4));
+        Record("campaign-cache-direct", op, Word(base, op + 0x11C), rewound ? 1 : 0);
+        return;
+    }
+    char skipped[0x61] = {};
+    for (unsigned i = 0; i < 0x60; ++i) { const int c = byte(pos + i); skipped[i] = c > 31 && c < 127 ? char(c) : (c ? '.' : 0); if (!c) break; }
+    LOGI("lan: cache reorder: %s at %08X (pos was %08X, entry there %s)", want, found, pos, skipped);
+    Record("campaign-cache-reorder", found, pos, found > pos ? 1 : 2);
+    Put(base, cache + 4, found);
+    Put(base, op + 0x120, 0);
+}
+
 void ObserveCampaignActors(const uint8_t* base) {
     const auto loader = Word(base, 0x4ACFBC);
     if (!probe.campaign || !probe.title_online || !probe.loading || probe.phase != 5 || probe.campaign_stage != 3 ||
@@ -496,6 +627,7 @@ template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, 
             Record("campaign-loader-state", state, Word(base, loader + 0xC), Word(base, loader + 0x70));
             if (state == 5) Record("campaign-gameplay-counts", Word(base, game + 0x44), Word(base, game + 0x4C), Word(base, game + 0xEC));
         }
+        if (state == 4) RecoverCacheOrder(invoke, base);
         if (state == 4 && g_manager_drive) {
             // nobody runs the sound manager's frame on this path: run it here, as the frame loop would
             const auto manager = Word(base, 0x4AD2FC);
@@ -516,6 +648,81 @@ template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, 
                 Record("campaign-wait-stream", pending, stream ? Word(base, uint64_t(stream) + 0x24) : ~0u, Word(base, loader + 0xC) | Word(base, loader + 0x70) << 8);
                 if (pending && Span(base, pending, 0x20))
                     Record("campaign-wait-request", Word(base, pending), Word(base, uint64_t(pending) + 4), Word(base, uint64_t(pending) + 8));
+                if (pending && Span(base, pending, 0xA4)) {
+                    // the bank request (vtable 43EDD4 family) reads its soundbank at +18 and wavebank at +54;
+                    // each reader's +14 is its state (1 issue, 2 reading, 4 finish) and +2C the read handle,
+                    // whose +10 byte goes to 1 when 1D31D2 completes it
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const uint64_t reader = uint64_t(pending) + (i ? 0x54 : 0x18);
+                        const auto handle = Word(base, reader + 0x2C);
+                        const uint32_t flags = handle && Span(base, handle, 0x14)
+                            ? uint32_t(base[handle + 0x10]) | uint32_t(base[handle + 0x11]) << 8 | uint32_t(base[handle + 0x12]) << 16 : ~0u;
+                        Record(i ? "campaign-wait-bank-wave" : "campaign-wait-bank-sound", Word(base, reader + 0x14), handle, flags);
+                    }
+                    Record("campaign-wait-budget", Word(base, 0x4B4FB8), Word(base, uint64_t(pending) + 0x74), Word(base, 0x4B39B8));
+                    // the readers sit in state 1 waiting for their open op: the file scheduler (1D2F76) runs one op
+                    // at a time from [4B39BC], skips all work while [4B39E4] is set, and holds while [4B39C0] is set
+                    const auto current = Word(base, 0x4B39BC);
+                    Record("campaign-wait-io", uint32_t(base[0x4B39E4]) | uint32_t(base[0x4B39C0]) << 8, current,
+                           current && Span(base, current, 0x40) ? Word(base, current) : ~0u);
+                    Record("campaign-wait-io-queues", Word(base, 0x4B39C4), Word(base, 0x4B39CC), Word(base, 0x4B39D4) ? Word(base, 0x4B39D4) : Word(base, 0x4B39DC));
+                    if (current && Span(base, current, 0x40)) {
+                        static uint32_t logged_current = 0;
+                        if (current != logged_current) {
+                            logged_current = current;
+                            LOGI("lan: io current %08X vt=%08X words %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",
+                                 current, Word(base, current), Word(base, current + 4), Word(base, current + 8), Word(base, current + 0xC),
+                                 Word(base, current + 0x10), Word(base, current + 0x14), Word(base, current + 0x18), Word(base, current + 0x1C),
+                                 Word(base, current + 0x20), Word(base, current + 0x24), Word(base, current + 0x28), Word(base, current + 0x2C),
+                                 Word(base, current + 0x30));
+                        }
+                    }
+                    // the current op reads through the CacheFile at [4B39B0] (1D4A7E, state at op+120): the cache
+                    // copies from loaded blocks and only prefetches more (1D4781) while +3C (block read in flight)
+                    // and +3D are clear; its block read completes through 1D471C
+                    if (current && Span(base, current, 0x248)) {
+                        Record("campaign-wait-op-state", Word(base, current + 0x120), Word(base, current + 0x118));
+                        // state 3: the 0x120-byte entry header read from the cache (op+124, name first, size at
+                        // op+228) is not the file asked for (op+14): the cache is a load-ordered pack, so this
+                        // names the file the pack holds at this point, and its expected order
+                        static uint32_t logged_header = 0;
+                        if (Word(base, current + 0x120) == 3 && current != logged_header) {
+                            logged_header = current;
+                            char want[97] = {}, got[97] = {};
+                            std::memcpy(want, base + current + 0x14, 96);
+                            std::memcpy(got, base + current + 0x124, 96);
+                            for (auto& c : got) if (c && (c < 32 || c > 126)) c = '.';
+                            LOGI("lan: cache header mismatch want=%s got=%s got_size=%08X want_size=%08X", want, got,
+                                 Word(base, current + 0x228), Word(base, current + 0x118));
+                        }
+                    }
+                    const auto cache = Word(base, 0x4B39B0);
+                    if (cache && Span(base, cache, 0x40)) {
+                        Record("campaign-wait-cache", uint32_t(base[cache + 0x3C]) | uint32_t(base[cache + 0x3D]) << 8 | uint32_t(base[cache + 0x3E]) << 16,
+                               Word(base, cache + 0x28), Word(base, cache + 0xC) | Word(base, cache + 0x10) << 16);
+                        Record("campaign-wait-cache-pos", Word(base, cache + 0x4), Word(base, cache), Word(base, cache + 0x24));
+                        static uint32_t logged_cache = 0; static unsigned cache_logs = 0;
+                        if (cache != logged_cache || cache_logs < 6) {
+                            logged_cache = cache; ++cache_logs;
+                            std::string words;
+                            for (unsigned o = 0; o < 0x40; o += 4) { char w[12]; std::snprintf(w, sizeof w, " %08X", Word(base, cache + o)); words += w; }
+                            LOGI("lan: cache %08X words%s", cache, words.c_str());
+                        }
+                    } else Record("campaign-wait-cache", ~0u, cache, 0);
+                    for (unsigned i = 0; i < 2; ++i) {
+                        const auto handle = Word(base, uint64_t(pending) + (i ? 0x54 : 0x18) + 0x2C);
+                        if (handle && Span(base, handle, 0x20))
+                            Record(i ? "campaign-wait-op-wave" : "campaign-wait-op-sound", Word(base, handle), Word(base, uint64_t(handle) + 0xC),
+                                   Word(base, uint64_t(handle) + 0x14));
+                    }
+                    const auto name = Word(base, uint64_t(pending) + 0xC);
+                    if (pending != probe.wait_named && name && Span(base, uint64_t(name) + 2, 96)) {
+                        probe.wait_named = pending;
+                        char path[97] = {};
+                        std::memcpy(path, base + name + 2, 96);
+                        LOGI("lan: stuck bank request %08X path=%s", pending, path);
+                    }
+                }
                 // the sound manager's frame (2057AC, vtable 43E4B0 +14) runs the stream queue; count who reaches it
                 Record("campaign-wait-updates", g_manager_updates.exchange(0), g_manager_driven);
                 // the movie played inside the load leaves its stream request in flight on a LAN campaign, and the
@@ -1188,6 +1395,9 @@ X86_FUNC(sub_000C326C) {
     if (Enabled() && probe.campaign && probe.title_online) {
         const auto loader = Word(base, 0x4ACFBC);
         Record("campaign-native-abort", Word(base, ctx.esp), Word(base, uint64_t(loader) + 8), Word(base, uint64_t(loader) + 0x70));
+        // the native end ran, but on the host it did not always leave the level (the user had to quit by hand):
+        // StoryTick still checks a few seconds later
+        if (probe.loading.load()) probe.quit_game = true;
         if (probe.had_peer.exchange(false)) probe.peer_lost = true;
     }
     __imp__sub_000C326C(ctx, base);
@@ -1253,7 +1463,9 @@ X86_FUNC(sub_0016EEC0) {
 // android: COOPERATIVE LAN from the Select Mode popup
 bool DarkwatchLanStart(int role) {
     if ((role != 1 && role != 2) || EnvEnabled()) return false;
-    if (g_lan_started.load() && probe.phase != 9) return false;  // one session at a time
+    // one session at a time; but a session that reached the campaign is over once Select Mode is back (the
+    // game was quit or the other player dropped), even if its phase never got to 9: starting again used to fail
+    if (g_lan_started.load() && probe.phase != 9 && !probe.loading.load() && !probe.campaign_stage) return false;
     {
         std::lock_guard lock(probe.mutex);
         if (probe.log) std::fclose(probe.log);
@@ -1270,6 +1482,7 @@ bool DarkwatchLanStart(int role) {
     probe.started = probe.changed = Clock::now();
     probe.failed = false; probe.members = 0;
     probe.start_requested = false; probe.lobby_ready = false; probe.had_peer = false; probe.peer_lost = false;
+    probe.quit_game = false; probe.quitting = false;
     { std::lock_guard lock(probe.mutex); probe.local_name.clear(); probe.peer_name.clear(); }
     darkwatch::lan::SetAdvertisedName({});
     darkwatch::lan::Advertise(role == 1);
@@ -1292,6 +1505,13 @@ void DarkwatchLanNames(std::string& local, std::string& peer) {
     local = probe.local_name; peer = probe.peer_name;
 }
 bool DarkwatchLanTakePeerLost() { return probe.peer_lost.exchange(false); }
+// android: the story channel stopped hearing the other phone in the middle of the campaign (it crashed or its
+// battery died): the native session may never notice, so say it here
+bool DarkwatchLanTakeQuitGame() { return probe.quit_game.exchange(false); }
+void DarkwatchLanMarkPeerLost() {
+    Record("campaign-peer-silent");
+    probe.had_peer = false; probe.peer_lost = true;
+}
 void DarkwatchLanRequestStart() {
     if (probe.role == 1 && probe.lobby_ready.load() && !probe.start_requested.exchange(true)) Record("campaign-start-requested");
 }

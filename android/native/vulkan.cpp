@@ -4880,7 +4880,9 @@ void VulkanBackend::Present(const Surface& front) {
     bool shown = AcquireImage(index);
     if (shown) {
         present_index_ = index;
-        if (t && std::chrono::steady_clock::now() - shot_last_ >= std::chrono::seconds(15)) QueueShot(*t);
+        const auto since = std::chrono::steady_clock::now() - shot_last_;
+        if (t && (since >= std::chrono::seconds(15) ||
+                  (since >= std::chrono::milliseconds(700) && shot::TakeRequest()))) QueueShot(*t);
         DrawFrame(t, index);
     }
     Submit(false, shown);

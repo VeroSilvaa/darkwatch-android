@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include <zlib.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -73,9 +74,14 @@ void Encode(std::vector<uint8_t> pixels, uint32_t w, uint32_t h, bool bgra, floa
 }
 }  // namespace
 
+// android: game code asks for a picture at a moment worth seeing (co-op trace: cinematics, teleports ...)
+std::atomic<bool> g_requested{false};
+bool TakeRequest() { return g_requested.exchange(false); }
+
 void Save(std::vector<uint8_t> pixels, uint32_t w, uint32_t h, bool bgra, float aspect) {
     static const auto start = std::chrono::steady_clock::now();
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::thread(Encode, std::move(pixels), w, h, bgra, aspect, t).detach();
 }
 }  // namespace shot
+void DarkwatchRequestShot() { shot::g_requested = true; }

@@ -571,6 +571,13 @@ bool DarkwatchVersusSkipPreload(X86Context& ctx, uint8_t* base) {
 bool DarkwatchCharacterPrepareOnline(const X86Context& ctx, uint8_t* base) {
     if (online_ordinal == 2) return true;
     const auto state = mission.load();
+    // the mission began without the extra character content (gate=content): nothing was swapped, so the
+    // native co-op actors load as they are and there is nothing to prepare
+    if (!state) {
+        static bool noted = false;
+        if (!noted) { noted = true; LOGI("Online character preparation: extra characters unavailable (%u); native actors", unsigned(unavailable.load())); }
+        return true;
+    }
     uint32_t manager = 0, count = 0; bool coop = false;
     if ((state & 3) != 2 || !owner || !Read(base, uint64_t(owner) + 0x4C, count) || count != 1 ||
         !Read(base, 0x4AD370, manager) || !CoopTemplate(base, manager, coop)) {
