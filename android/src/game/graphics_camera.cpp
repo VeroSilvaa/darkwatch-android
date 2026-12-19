@@ -14,6 +14,7 @@
 #include "cpu/x86_context.h"
 #include "cpu/x86_ops.h"
 #include "kernel/memory.h"
+#include "xdk/d3d8.h"
 
 extern "C" void sub_00216B7C(X86Context& ctx, uint8_t* base);
 
@@ -55,6 +56,7 @@ struct ShoulderBlend {
 std::array<ShoulderBlend, 4> g_shoulder_blends;
 struct WeaponView {uint32_t frame = 0, renderer = 0, camera = 0, raster = 0; float scale = 1;};
 thread_local WeaponView g_weapon_view;
+thread_local uint32_t g_weapon_pass_frame = 0;
 struct PowerView {uint32_t frame = 0, node = 0, raster = 0; float scale = 1;};
 thread_local PowerView g_power_view;
 using Vector = std::array<float, 3>;
@@ -896,6 +898,8 @@ void DarkwatchBeginWeaponView(X86Context& ctx, uint8_t* base) {
         !Read(base, ctx.esi + 4) || !Span(base, ctx.ebp, 12) ||
         Read(base, ctx.ebp + 8) != player.camera ||
         ctx.esp < 256 || !Span(base, uint64_t(ctx.esp) - 256, 256)) return;
+    // android: tag the hands/weapon draws so the backend can tell them from the world pass
+    if (!g_weapon_pass_frame) { g_weapon_pass_frame = ctx.ebp; d3d::State().weapon_pass = true; }
     const uint32_t percent = darkwatch::view::Snapshot(player.player).viewmodel_fov_percent;
     if (percent < 50 || percent > 150) return;
     float previous;
@@ -909,6 +913,7 @@ void DarkwatchBeginWeaponView(X86Context& ctx, uint8_t* base) {
 void DarkwatchEndWeaponView(X86Context& ctx, uint8_t* base) {
     // Match the invocation as well as the camera: a nested draw must not restore
     // the outer draw early. Restore the prior world scale even if settings change.
+    if (g_weapon_pass_frame && ctx.ebp == g_weapon_pass_frame) { g_weapon_pass_frame = 0; d3d::State().weapon_pass = false; }
     const WeaponView saved = g_weapon_view;
     if (!saved.frame || ctx.ebp != saved.frame || ctx.esi != saved.renderer ||
         ctx.edi != saved.camera) return;

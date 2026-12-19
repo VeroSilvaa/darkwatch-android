@@ -94,6 +94,8 @@ inline void Return(X86Context& ctx, uint32_t value, int stack_args) {
 }
 
 // runs guest code from the host on the current guest thread
+// the host thread's name, as a debugger, the system and the perf log show it
+void SetHostThreadName(const char* name);
 uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t count);
 inline uint32_t CallGuest(X86Context& ctx, uint32_t fn, std::initializer_list<uint32_t> args) {
     return CallGuest(ctx, fn, args.begin(), args.size());

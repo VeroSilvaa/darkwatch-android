@@ -154,7 +154,7 @@ void Init() {
         g_instance = app::Instance();
         g_local = g_instance ? htonl(0x7F000000u | uint32_t(g_instance)) : PrimaryAddress();
         LOGI("xnet: %s address %s", g_instance ? "loopback instance" : "LAN", Ip(g_local).c_str());
-        std::thread(Pump).detach();
+        std::thread([] { kernel::SetHostThreadName("xnet"); Pump(); }).detach();
     });
 }
 

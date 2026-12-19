@@ -146,6 +146,6 @@ set_source_files_properties(${GAME}/game/ragdolls.cpp ${GAME}/game/third_person_
     PROPERTIES COMPILE_DEFINITIONS DARKWATCH_PRIVATE_CLIPS)
 set_source_files_properties(${NATIVE}/vk_shader.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_HLSL)
 target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang glslang-default-resource-limits
-                      vulkan android log)
+                      vulkan android log z)
 # 16 KB pages, as Android 15 devices may have
 target_link_options(main PRIVATE -Wl,-z,max-page-size=16384)

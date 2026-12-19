@@ -25,6 +25,16 @@ void WindowPixels(int& w, int& h);
 }  // namespace host
 
 // the render resolution following the frame rate (dynamic_resolution.cpp)
+namespace shot {
+// a copy of the game's frame, RGBA or BGRA 8 bits, to encode as a PNG off the render thread
+void Save(std::vector<uint8_t> pixels, uint32_t w, uint32_t h, bool bgra, float aspect);
+}  // namespace shot
+
+namespace perf {
+void Start();  // the 5 s `perf:` lines: frame pacing, cpu per thread, memory, clocks
+void Frame();  // each presented frame
+}  // namespace perf
+
 namespace dynres {
 uint32_t Percent();  // the render resolution in use, percent of the screen's: RENDER RESOLUTION's while it is off
 void Frame();        // vulkan thread, each present

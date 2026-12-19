@@ -2,6 +2,7 @@
 #include "core/input.h"
 #include "cpu/x86_context.h"
 #include "kernel/memory.h"
+#include "kernel/kernel.h"
 #include <cstring>
 
 namespace {
@@ -62,4 +63,38 @@ void ResetCoopInput() {
     input::SetCoopKeyboard(false);
     input::SetSinglePlayerController(true);
 }
+}
+
+// android: COOPERATIVE LAN, the Select Mode popup's third option. EA939 already serves both
+// authored options by index (0 split screen, 1 co-op); index 2 falls through it untouched.
+uint32_t DarkwatchCharacterMenuOwnerForLan(const uint8_t* base);
+void DarkwatchCoopLanOpen(uint32_t owner);
+namespace {
+constexpr char kLanLabel[] = "~COOPERATIVE LAN";
+}
+void DarkwatchCoopLanOption(X86Context& ctx, uint8_t* base) {
+    // EAB0E: both authored options are in, before the popup's cancel callback
+    if (!base || ctx.esi != 0xEA939 || !ctx.ebx || !mem::IsCommitted(ctx.ebx) ||
+        ctx.esp < 0x1000 || !mem::IsCommitted(ctx.esp - 0x200) || !mem::IsCommitted(ctx.esp - 1)) return;
+    X86Context call = ctx;
+    const uint32_t scratch = ctx.esp - 0x100;  // label text and its owned reference, below the caller's frame
+    std::memset(base + scratch, 0, 0x60);
+    std::memcpy(base + scratch, kLanLabel, sizeof(kLanLabel));
+    const uint32_t ref = scratch + 0x40;
+    call.esp = scratch - 0x10;
+    call.ecx = ref;
+    kernel::CallGuest(call, 0x138FA, {scratch});
+    // the option callback, by value as EA8D3 builds it: {vtable, owner, function, 0, enabled}
+    call.ecx = ctx.ebx;
+    kernel::CallGuest(call, 0x1EC330, {ref, 0x42A65C, ctx.edi, ctx.esi, 0, 1});
+    call.ecx = ref;
+    kernel::CallGuest(call, 0x11C1A, {});
+}
+void DarkwatchCoopLanChosen(X86Context& ctx, uint8_t* base) {
+    // EA972, inside EA939 once index 0 is ruled out: [ebp+8] is the chosen option
+    if (!base || ctx.ebp < 0x10 || !mem::IsCommitted(ctx.ebp + 8)) return;
+    uint32_t index;
+    std::memcpy(&index, base + ctx.ebp + 8, 4);
+    if (index != 2) return;
+    DarkwatchCoopLanOpen(DarkwatchCharacterMenuOwnerForLan(base));
 }

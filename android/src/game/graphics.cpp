@@ -30,7 +30,10 @@
 #include "common/character_runtime.h"
 #include "common/prompts.h"
 #include "common/settings_skin.h"
+#include "common/options.h"
 #include "common/language.h"
+#include "common/lan_mode.h"
+#include <SDL3/SDL.h>
 
 // native/touch.cpp: the touch controls' layout editor, over the screen
 namespace touch {
@@ -62,6 +65,12 @@ std::atomic<uint32_t> g_quit_owner{0};
 // 0: awaiting choice, 1: confirm requested, 2: close queued, 3: close failed.
 std::atomic<unsigned> g_quit_choice{0};
 bool g_quit = false, g_open_quit = false, g_quit_ready = false;
+// android: COOPERATIVE LAN window, opened from the Select Mode popup over Main
+std::atomic<uint32_t> g_lan_owner{0};
+bool g_lan = false, g_open_lan = false, g_lan_ready = false, g_lan_typing = false;
+int g_lan_page = 0;  // 0 host or join, 1 the host's address, 2 the session
+char g_lan_ip[32] = {};
+std::string g_lan_local;
 bool g_characters = false, g_open_characters = false;
 bool g_coop = false, g_open_coop = false, g_coop_ui_ready = false;
 std::atomic<uint32_t> g_coop_owner{0};
@@ -134,7 +143,7 @@ float MenuScale() {
                               display.y * g_pause_viewport[3] / (tall ? 800.f : 600.f));
     }
     float scale = std::min(display.x / 1280.f, display.y / 720.f);
-    if (!g_coop && !g_characters && !g_quit) scale *= .8f;
+    if (!g_coop && !g_characters && !g_quit && !g_lan) scale *= .8f;
     return std::max(.5f, scale);
 }
 void PublishCoopSetup(const CoopSetupState& state) {
@@ -251,9 +260,11 @@ void Close() {
     if (g_confirm) Revert();
     g_open = false;
     const auto quit_owner = g_quit_owner.exchange(0);
+    const auto lan_owner = g_lan_owner.exchange(0);
     g_quit_choice = 0;
     g_character_choice = -1;
-    if (g_characters_owner.exchange(0) || quit_owner) {g_leave = false; g_visual = false;}
+    if (g_lan_typing) {SDL_StopTextInput(SDL_GetKeyboardFocus()); g_lan_typing = false;}
+    if (g_characters_owner.exchange(0) || quit_owner || lan_owner) {g_leave = false; g_visual = false;}
     else g_leave = true;
     g_released = false;
     g_block_release = true;
@@ -533,7 +544,7 @@ void PadNavigation() {
     if (p && p != previous) {
         // A click outside the panel clears ImGui focus; the next pad action must reclaim it.
         if (g_open && !GImGui->NavWindow) {
-            auto* window = ImGui::FindWindowByName(g_pause_main ? "Pause" : g_coop ? "Co-op" : g_quit ? "Quit to Desktop" :
+            auto* window = ImGui::FindWindowByName(g_pause_main ? "Pause" : g_coop ? "Co-op" : g_quit ? "Exit" : g_lan ? "Co-op LAN" :
                 g_characters ? "Characters" : g_audio ? "Audio" : g_controls ? "Controls" : "Graphics");
             if (window && window->WasActive) ImGui::FocusWindow(window, ImGuiFocusRequestFlags_RestoreFocusedChild);
         }
@@ -1186,6 +1197,17 @@ void DarkwatchDesktopQuitOpen(uint32_t owner) {
     g_leave = false; g_visual = true; g_released = false; g_pad = 0;
 }
 
+void DarkwatchCoopLanOpen(uint32_t owner) {
+    if (!owner || g_lan_owner.load() == owner) return;
+    int phase; unsigned members; bool loading, failed;
+    DarkwatchLanStatus(phase, members, loading, failed);
+    g_lan_page = phase >= 1 && phase <= 8 ? 2 : 0;  // a session under way reopens on its status
+    g_lan_local = darkwatch::lan::LocalIp();
+    g_lan_owner = owner;
+    g_leave = false; g_visual = true; g_released = false; g_pad = 0;
+}
+uint32_t DarkwatchCharacterMenuOwnerForLan(const uint8_t* base) { return darkwatch::CharacterMenuOwner(base); }
+
 void DarkwatchGraphicsInit() {
     std::error_code error;
     if (!std::filesystem::exists(app::ExeDir() / app::kGame.settings, error))
@@ -1204,6 +1226,8 @@ void DarkwatchGraphicsWindow(void* window) {
     const auto fonts = skin::Initialize(io.Fonts, app::ExeDir() / "hd-ui.pack", package);
     preview::Initialize(io.Fonts, app::ExeDir() / "character-previews.pack", app::ExeDir() / "gameplay-hd");
     g_body = fonts.body; g_title = fonts.title;
+    LOGI("ui skin: %s (packfile %s)", g_body ? "game fonts and frames" : "unavailable, default font",
+         package.empty() ? "from the disc image" : package.string().c_str());
     if (!g_body) { ImFontConfig font; font.SizePixels = 22; g_body = io.Fonts->AddFontDefault(&font); }
     if (!g_title) g_title = g_body;
 #ifdef _WIN32
@@ -1279,6 +1303,12 @@ void DarkwatchGraphicsPad(int port, input::Pad& pad) {
         } else if (quit_owner && g_quit_choice.load() == 1) {
             g_quit_choice = darkwatch::ConfirmDesktopQuit(mem::Base(), quit_owner) ? 2 : 3;
         }
+        // Main gone (the campaign loading, or another page): the LAN window goes with it
+        const auto lan_owner = g_lan_owner.load();
+        if (lan_owner && darkwatch::CharacterMenuOwner(mem::Base()) != lan_owner) {
+            g_lan_owner = 0;
+            g_block_release = true;
+        }
         darkwatch::EnsureNativePauseEntries(mem::Base());
         const auto pause_action = g_pause_action.exchange(0);
         if (pause_action) {
@@ -1290,8 +1320,8 @@ void DarkwatchGraphicsPad(int port, input::Pad& pad) {
         const auto entry = darkwatch::TakeNativePauseEntry(mem::Base(), state.options);
         bool controls = state.route == darkwatch::GraphicsMenuRoute::Controls;
         bool visual = state.route == darkwatch::GraphicsMenuRoute::Visual || state.route == GraphicsMenuRoute::Audio ||
-                      controls || state.multiplayer_pause || g_characters_owner.load() || g_quit_owner.load() || coop.owner;
-        const uint32_t owner_port = coop.owner || g_characters_owner.load() || g_quit_owner.load() ? 0 : state.paused ? state.input_port :
+                      controls || state.multiplayer_pause || g_characters_owner.load() || g_quit_owner.load() || g_lan_owner.load() || coop.owner;
+        const uint32_t owner_port = coop.owner || g_characters_owner.load() || g_quit_owner.load() || g_lan_owner.load() ? 0 : state.paused ? state.input_port :
             state.route == GraphicsMenuRoute::Hidden ? g_navigation_port.load() : 0;
         if (g_navigation_port.exchange(owner_port) != owner_port) {
             g_pad = 0; g_released = false;
@@ -1410,9 +1440,10 @@ void DarkwatchGraphicsUi(double fps) {
     g_audio = state.route == GraphicsMenuRoute::Audio || (g_controls && pause_entry == 3);
     g_characters = g_characters_owner.load() != 0;
     g_quit = g_quit_owner.load() != 0;
+    g_lan = g_lan_owner.load() != 0;
     g_options = g_coop ? coop.owner : g_characters ? g_characters_owner.load() : state.options;
     g_subtitles_available = state.subtitles_available;
-    bool visible = (state.route == GraphicsMenuRoute::Visual || g_controls || g_audio || g_characters || g_quit || g_coop || g_pause_main) && !g_leave && !g_configuring;
+    bool visible = (state.route == GraphicsMenuRoute::Visual || g_controls || g_audio || g_characters || g_quit || g_lan || g_coop || g_pause_main) && !g_leave && !g_configuring;
     if (!visible) {
         if (g_confirm) Revert();
         g_open = false;
@@ -1426,7 +1457,7 @@ void DarkwatchGraphicsUi(double fps) {
         return;
     }
     const uint32_t view_player = state.paused ? state.input_port : 0;
-    bool just_opened = !g_open || g_open_pause_main != g_pause_main || g_view_player != view_player || g_open_coop != g_coop || g_open_quit != g_quit || g_open_controls != g_controls || g_open_audio != g_audio || g_open_characters != g_characters || g_open_options != g_options ||
+    bool just_opened = !g_open || g_open_pause_main != g_pause_main || g_view_player != view_player || g_open_coop != g_coop || g_open_quit != g_quit || g_open_lan != g_lan || g_open_controls != g_controls || g_open_audio != g_audio || g_open_characters != g_characters || g_open_options != g_options ||
                        g_open_page != state.page || g_open_pause_entry != pause_entry;
     if (just_opened) {
         LOGI("menu: opened page=%u player=%u paused=%u controls=%u audio=%u characters=%u coop=%u", unsigned(state.page), view_player + 1, unsigned(state.paused), unsigned(g_controls), unsigned(g_audio), unsigned(g_characters), unsigned(g_coop));
@@ -1441,6 +1472,7 @@ void DarkwatchGraphicsUi(double fps) {
         g_open_characters = g_characters;
         g_open_coop = g_coop; g_coop_ui_ready = false;
         g_open_quit = g_quit; g_quit_ready = false;
+        g_open_lan = g_lan; g_lan_ready = false;
         g_open_audio = g_audio;
         g_audio_draft = state.audio; g_sound_output_draft = static_cast<int>(audio::GetSoundOutput());
         g_monster_screams_draft = MonsterScreamsVolume();
@@ -1482,8 +1514,8 @@ void DarkwatchGraphicsUi(double fps) {
     ImGui::SetNextFrameWantCaptureMouse(true);
     const float scale = MenuScale();
     io.FontGlobalScale = scale / g_font_scale;
-    const bool tall_settings = !g_coop && !g_characters && !g_quit && !g_audio && !g_pause_main;
-    ImVec2 size = g_quit ? ImVec2(720 * scale, 360 * scale) :
+    const bool tall_settings = !g_coop && !g_characters && !g_quit && !g_lan && !g_audio && !g_pause_main;
+    ImVec2 size = g_quit ? ImVec2(720 * scale, 360 * scale) : g_lan ? ImVec2(760 * scale, 420 * scale) :
         ImVec2(960 * scale, std::min((tall_settings ? 800 : 600) * scale, io.DisplaySize.y - 24 * scale));
     const ImVec2 viewport_pos = g_local_pause ? ImVec2(io.DisplaySize.x * g_pause_viewport[0], io.DisplaySize.y * g_pause_viewport[1]) : ImVec2(0, 0);
     const ImVec2 viewport_size = g_local_pause ? ImVec2(io.DisplaySize.x * g_pause_viewport[2], io.DisplaySize.y * g_pause_viewport[3]) : io.DisplaySize;
@@ -1522,12 +1554,12 @@ void DarkwatchGraphicsUi(double fps) {
     ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, {.55f,.04f,.05f,.8f});
     ImGui::PushFont(g_body);
     const bool controls_page = g_controls && !g_page_graphics && !g_audio;
-    ImGui::Begin(g_pause_main ? "Pause" : g_coop ? "Co-op" : g_quit ? "Quit to Desktop" : g_characters ? "Characters" : g_audio ? "Audio" : g_controls ? "Controls" : "Graphics", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::Begin(g_pause_main ? "Pause" : g_coop ? "Co-op" : g_quit ? "Exit" : g_lan ? "Co-op LAN" : g_characters ? "Characters" : g_audio ? "Audio" : g_controls ? "Controls" : "Graphics", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::SetWindowFontScale(1);
     skin::Frame(ImGui::GetWindowDrawList(), {pos.x, pos.y + 60 * scale}, {size.x, size.y - 60 * scale});
     ImGui::PushFont(g_title);
     if (g_controller_layout) ImGui::SetWindowFontScale(.75f);
-    const char* title = language::Text(g_pause_main ? "PAUSE" : g_coop ? "CO-OP" : g_quit ? "QUIT TO DESKTOP" : g_characters ? "CHOOSE CHARACTER" : g_audio ? "AUDIO" : g_controller_layout ? "CONTROLLER LAYOUT" : controls_page ? "CONTROLS" : "GRAPHICS");
+    const char* title = language::Text(g_pause_main ? "PAUSE" : g_coop ? "CO-OP" : g_quit ? "EXIT" : g_lan ? "COOPERATIVE LAN" : g_characters ? "CHOOSE CHARACTER" : g_audio ? "AUDIO" : g_controller_layout ? "CONTROLLER LAYOUT" : controls_page ? "CONTROLS" : "GRAPHICS");
     const float title_width = ImGui::CalcTextSize(title).x;
     const float title_room = size.x - 128 * scale;
     if (title_width > title_room) ImGui::SetWindowFontScale(ImGui::GetCurrentWindow()->FontWindowScale * title_room / title_width);
@@ -1559,6 +1591,91 @@ void DarkwatchGraphicsUi(double fps) {
         ImGui::End(); ImGui::PopFont(); ImGui::PopStyleColor(23); ImGui::PopStyleVar(5);
         return;
     }
+    if (g_lan) {
+        // Require the opening press to be released before accepting a choice, as in EXIT.
+        const bool ready_before = g_lan_ready;
+        if (!just_opened && g_released && !io.MouseDown[0] &&
+            !ImGui::IsKeyDown(ImGuiKey_Enter) && !ImGui::IsKeyDown(ImGuiKey_KeypadEnter) && !ImGui::IsKeyDown(ImGuiKey_Space) &&
+            !ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) g_lan_ready = true;
+        const bool focus = g_lan_ready && !ready_before;
+        const ImVec2 button{210 * scale, 39 * scale};
+        int phase; unsigned members; bool loading, failed;
+        DarkwatchLanStatus(phase, members, loading, failed);
+        const bool back = ImGui::IsKeyPressed(ImGuiKey_Escape, false) || GamepadBack() ||
+                          ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+        auto line = [&](float y, const char* text) { ImGui::SetCursorPos({70 * scale, y * scale}); ImGui::TextUnformatted(text); };
+        char text[128];
+        ImGui::BeginDisabled(!g_lan_ready);
+        if (g_lan_page == 0) {
+            line(120, language::Text("Two players on one Wi-Fi, each on their own device."));
+            std::snprintf(text, sizeof(text), "%s %s", language::Text("THIS DEVICE:"),
+                          g_lan_local.empty() ? language::Text("NO WI-FI") : g_lan_local.c_str());
+            line(170, text);
+            ImGui::SetCursorPos({50 * scale, 320 * scale});
+            if (focus) { ImGui::SetKeyboardFocusHere(); GImGui->NavDisableHighlight = false; }
+            const bool host = MenuButton("HOST", button);
+            ImGui::SameLine(275 * scale);
+            const bool join = MenuButton("JOIN", button);
+            ImGui::SameLine(500 * scale);
+            const bool cancel = MenuButton("BACK", button);
+            if (host && DarkwatchLanStart(1)) g_lan_page = 2;
+            else if (join) g_lan_page = 1;
+            else if (cancel || back) Close();
+        } else if (g_lan_page == 1) {
+            line(110, language::Text("Host address (shown on the host's screen)."));
+            line(145, language::Text("Leave it empty to search the network."));
+            ImGui::SetCursorPos({70 * scale, 200 * scale});
+            ImGui::SetNextItemWidth(620 * scale);
+            if (focus) ImGui::SetKeyboardFocusHere();
+            ImGui::InputText("##lan_ip", g_lan_ip, sizeof(g_lan_ip), ImGuiInputTextFlags_CharsDecimal);
+            // the soft keyboard follows the field: a phone has no other way to type the address
+            if (ImGui::GetIO().WantTextInput != g_lan_typing) {
+                g_lan_typing = ImGui::GetIO().WantTextInput;
+                if (g_lan_typing) SDL_StartTextInput(SDL_GetKeyboardFocus());
+                else SDL_StopTextInput(SDL_GetKeyboardFocus());
+            }
+            ImGui::SetCursorPos({180 * scale, 320 * scale});
+            const bool cancel = MenuButton("BACK", button);
+            ImGui::SameLine(430 * scale);
+            const bool connect = MenuButton("CONNECT", button);
+            if (connect) {
+                if (g_lan_typing) { SDL_StopTextInput(SDL_GetKeyboardFocus()); g_lan_typing = false; }
+                {
+                    std::lock_guard<std::recursive_mutex> ui(app::UiLock());
+                    app::Get().join_ip = g_lan_ip;
+                }
+                if (DarkwatchLanStart(2)) g_lan_page = 2;
+            } else if (cancel || (back && !g_lan_typing)) g_lan_page = 0;
+        } else {
+            const char* status =
+                failed ? "Connection failed. Check that both devices are on the same Wi-Fi." :
+                loading ? "Starting the campaign..." :
+                phase == 1 ? "Creating the game..." :
+                phase == 2 ? "Searching for the host..." :
+                phase == 3 ? "Joining..." :
+                phase == 5 && members < 2 ? "Waiting for the second player..." :
+                phase == 5 ? "Both players in. Starting..." :
+                phase >= 7 ? "Leaving..." : "Starting the network...";
+            line(130, language::Text(status));
+            std::snprintf(text, sizeof(text), "%s %u / 2", language::Text("PLAYERS:"), members);
+            line(175, text);
+            if (!g_lan_local.empty()) {
+                std::snprintf(text, sizeof(text), "%s %s", language::Text("THIS DEVICE:"), g_lan_local.c_str());
+                line(220, text);
+            }
+            ImGui::SetCursorPos({275 * scale, 320 * scale});
+            if (focus) { ImGui::SetKeyboardFocusHere(); GImGui->NavDisableHighlight = false; }
+            const bool done = phase == 9 || failed;
+            const bool cancel = MenuButton(done ? "BACK" : "CANCEL", button);
+            if (cancel || back) {
+                if (!done) DarkwatchLanCancel();
+                else { g_lan_page = 0; }
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::End(); ImGui::PopFont(); ImGui::PopStyleColor(23); ImGui::PopStyleVar(5);
+        return;
+    }
     if (g_quit) {
         // Require the opening click/key/pad press to be released before accepting a choice.
         const bool ready_before = g_quit_ready;
@@ -1567,7 +1684,7 @@ void DarkwatchGraphicsUi(double fps) {
             !ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown)) g_quit_ready = true;
         const auto choice = g_quit_choice.load();
         ImGui::SetCursorPos({96 * scale, 140 * scale});
-        ImGui::TextUnformatted(language::Text(choice == 3 ? "Could not quit. Try again." : "Quit to desktop?"));
+        ImGui::TextUnformatted(language::Text(choice == 3 ? "Could not quit. Try again." : "Exit the game?"));
         ImGui::BeginDisabled(!g_quit_ready || choice == 1 || choice == 2);
         ImGui::SetCursorPos({180 * scale, 285 * scale});
         if (g_quit_ready && !ready_before) {
@@ -1576,7 +1693,7 @@ void DarkwatchGraphicsUi(double fps) {
         }
         const bool cancel = MenuButton("CANCEL", {210 * scale, 39 * scale});
         ImGui::SameLine(430 * scale);
-        const bool accept = MenuButton("QUIT", {210 * scale, 39 * scale});
+        const bool accept = MenuButton("EXIT", {210 * scale, 39 * scale});
         ImGui::EndDisabled();
         if (choice != 2 && (cancel || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
             GamepadBack() || ImGui::IsMouseClicked(ImGuiMouseButton_Right))) Close();

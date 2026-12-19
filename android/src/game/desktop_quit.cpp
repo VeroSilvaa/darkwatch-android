@@ -11,7 +11,7 @@
 
 namespace darkwatch {
 namespace {
-constexpr const char* kLabels[]{"~QUIT TO DESKTOP"};
+constexpr const char* kLabels[]{"~EXIT"};
 constexpr const char* kLinks[]{"~darkwatch_desktop_quit"};
 constexpr float kHeight = .21f * (6.f / 5.f);
 constexpr float kCenter = -.68f + kHeight;

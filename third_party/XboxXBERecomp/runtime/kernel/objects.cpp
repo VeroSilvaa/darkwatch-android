@@ -416,7 +416,7 @@ void SetTimer(ObjectRef timer, int64_t due, int32_t period_ms, uint32_t dpc, std
     std::lock_guard<std::mutex> lock(g_timer_lock);
     if (!g_timer_thread) {
         g_timer_thread = true;
-        std::thread(TimerLoop).detach();
+        std::thread([] { SetHostThreadName("timers"); TimerLoop(); }).detach();
     }
     {
         std::lock_guard<std::mutex> dl(g_dispatch);

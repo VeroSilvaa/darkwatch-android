@@ -2,6 +2,7 @@
 #include "hd_ui_assets.h"
 #include "hd_ui_filter.h"
 #include "portuguese_font.h"
+#include "kernel/disc.h"
 #include <imgui.h>
 #include <algorithm>
 #include <array>
@@ -33,6 +34,17 @@ inline bool Read(std::ifstream& f, uint64_t offset, void* out, size_t bytes) {
     f.clear(); f.seekg(std::streamoff(offset));
     return bool(f.read(static_cast<char*>(out), std::streamsize(bytes)));
 }
+// the original packfile.pck: a loose file, or (android) the file inside the mounted disc image
+struct Original {
+    std::ifstream file;
+    const kernel::Disc* disc = nullptr;
+    const kernel::Disc::Entry* entry = nullptr;
+};
+inline bool Read(Original& o, uint64_t offset, void* out, size_t bytes) {
+    if (o.entry) return offset + bytes <= uint64_t(o.entry->size) && bytes <= (64u << 20) &&
+                        o.disc->Read(*o.entry, offset, out, uint32_t(bytes)) == bytes;
+    return Read(o.file, offset, out, bytes);
+}
 struct Pack {
     std::ifstream file;
     std::array<hd::PackEntry, std::size(hd::kAssets)> entries{};
@@ -56,7 +68,7 @@ struct Pack {
         valid = next == h.bytes;
     }
 };
-inline bool Load(Pack& pack, std::ifstream& original, uint32_t offset, Image& out, bool hd = true) {
+inline bool Load(Pack& pack, Original& original, uint32_t offset, Image& out, bool hd = true) {
     const auto it = std::find_if(std::begin(hd::kAssets), std::end(hd::kAssets),
                                  [offset](const auto& a) { return a.offset == offset; });
     if (it == std::end(hd::kAssets)) return false;
@@ -80,7 +92,7 @@ inline bool Load(Pack& pack, std::ifstream& original, uint32_t offset, Image& ou
 inline uint32_t U32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline float Float(const uint8_t* p) { float v; std::memcpy(&v, p, 4); return v; }
 struct Metadata { std::vector<uint8_t> bytes; unsigned extended = 0, count = 0; float spacing = 0; };
-inline bool Meta(std::ifstream& original, uint32_t offset, uint32_t bytes, uint64_t hash, Metadata& out) {
+inline bool Meta(Original& original, uint32_t offset, uint32_t bytes, uint64_t hash, Metadata& out) {
     out.bytes.resize(bytes);
     if (!Read(original, offset, out.bytes.data(), bytes) || hd::Hash(out.bytes) != hash) return false;
     out.count = U32(out.bytes.data() + 28); out.extended = U32(out.bytes.data() + 32);
@@ -249,7 +261,11 @@ inline Fonts Initialize(ImFontAtlas* atlas, const std::filesystem::path& pack_pa
     if (detail::state.atlas == atlas && detail::state.fonts.body &&
         atlas->Fonts.contains(detail::state.fonts.body)) return detail::state.fonts;
     detail::state = {};
-    detail::Pack pack(pack_path); std::ifstream original(original_path, std::ios::binary);
+    detail::Pack pack(pack_path); detail::Original original;
+    if (!original_path.empty()) original.file.open(original_path, std::ios::binary);
+    if (!original.file.is_open())
+        if (const auto* disc = kernel::MountedDisc())
+            if (const auto* entry = disc->Find("packfile.pck"); entry && !entry->dir) { original.disc = disc; original.entry = entry; }
     detail::Image body, title, original_body, original_title;
     detail::Metadata body_meta, title_meta;
     if (!detail::Load(pack, original, 94020788, body) || !detail::Load(pack, original, 93423668, title) ||

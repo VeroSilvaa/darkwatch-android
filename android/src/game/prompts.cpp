@@ -666,7 +666,9 @@ bool ExtendTitleFont(X86Context& ctx,uint8_t* base,uint32_t font,uint32_t list,u
 void Refresh(uint8_t* base) {
     const int port=darkwatch::prompt_owner::Port(base);
     const auto prompt=port<0?input::GetControllerPromptSnapshot():input::GetControllerPromptSnapshot(port);
-    const auto device=prompt.device;const auto settings=darkwatch::ControlsSnapshot();
+    auto device=prompt.device;const auto settings=darkwatch::ControlsSnapshot();
+    // android: no pc keycaps. touch drives the guest pad, so a missing controller still shows xbox buttons
+    if(!device.controller){device.controller=true;device.family=input::ControllerFamily::Xbox;}
     if(!g_have_settings||device.controller!=g_device.controller||(device.controller&&device.family!=g_device.family)||
        prompt.bindings!=g_controller_bindings||
        std::memcmp(settings.bindings.data(),g_settings.bindings.data(),sizeof(settings.bindings))) {

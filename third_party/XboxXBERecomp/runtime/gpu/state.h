@@ -189,6 +189,7 @@ struct State {
     float zscale = 16777215.0f;  // depth buffer units per 1.0
     // Native UI, composited like host UI outside guest feedback surfaces.
     bool presentation_overlay = false;
+    bool weapon_pass = false;  // android: inside the first-person hands/weapon draw (DEDD0)
     bool presentation_safe_area = false;
     bool presentation_original_aspect = false; // Scoped full-page UI, never gameplay/subtitles.
     // Diagnostic provenance only; zero for immediate commands without a retained API caller.

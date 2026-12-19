@@ -4,6 +4,7 @@
 #include <SDL3/SDL_main.h>
 #include <android/log.h>
 #include <cstdlib>
+#include <pthread.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
@@ -28,6 +29,7 @@
 #include "app/app.h"
 #include "build_info.h"
 #include "common/controls.h"
+#include "common/lan_mode.h"
 #include "common/darkwatch_host_input.h"
 #include "common/options.h"
 #include "core/input.h"
@@ -57,6 +59,7 @@ void LogToLogcat() {
     dup2(fds[1], STDERR_FILENO);
     close(fds[1]);
     std::thread([fd = fds[0]] {
+        pthread_setname_np(pthread_self(), "logcat pipe");
         char buf[1024];
         std::string line;
         for (ssize_t n; (n = read(fd, buf, sizeof(buf))) > 0;) {
@@ -380,8 +383,15 @@ int main(int, char**) {
     // all end at ~0.7 s). Session mode = numbered file + fflush per line.
     // Must run before logx::Init: SessionEnabled() caches on first call.
     setenv("XBE_SESSION_LOG", "1", 1);
-    logx::Init((app::ExeDir() / "logs").string(), app::kGame.log);
+    pthread_setname_np(pthread_self(), "sdl main");
+    logx::Init(darkwatch::lan::LogDir().string(), app::kGame.log);
+    perf::Start();
     app::Load();
+    // a join address is only asked for in the COOPERATIVE LAN window: never one left from another run
+    {
+        std::lock_guard<std::recursive_mutex> ui(app::UiLock());
+        app::Get().join_ip.clear();
+    }
     if (app::kGame.init) app::kGame.init();
     app::LogSystem();
 

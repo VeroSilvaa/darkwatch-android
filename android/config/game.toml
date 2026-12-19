@@ -797,6 +797,15 @@ at = 0x000EABA0
 call = "DarkwatchCoopLabel"
 after = true
 
+# android: COOPERATIVE LAN below COOPERATIVE in Select Mode, then its choice (index 2) in EA939
+[[hook]]
+at = 0x000EAB0E
+call = "DarkwatchCoopLanOption"
+
+[[hook]]
+at = 0x000EA972
+call = "DarkwatchCoopLanChosen"
+
 [[hook]]
 at = 0x000EA94B
 call = "DarkwatchCoopProfile"

@@ -58,6 +58,7 @@ HLE_STDCALL(XInitDevices, 2) {
     if (!g_poller) {
         g_poller = true;
         std::thread([] {
+            kernel::SetHostThreadName("xinput poll");
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 UpdatePorts();

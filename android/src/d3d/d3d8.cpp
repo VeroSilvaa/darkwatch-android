@@ -250,12 +250,17 @@ void UpdateViewportConstants() {
     if (XDK_CDevice_Flags != xdk::kUnknown)
         SetDev(XDK_CDevice_Flags, (Dev(XDK_CDevice_Flags) & ~0x8000u) | (sampled ? 0x8000u : 0));
     float offset = sampled && g_state.rs[gpu::kRsMultiSampleAntiAlias] ? -0.5f : 0.0f;
-    float hw = v.w * sx * 0.5f, hh = v.h * sy * 0.5f;
+    // Darkwatch: the host never allocates the supersampled surface (factors above stay 1), so c-38/c-37
+    // follow the surface the draw really lands on. Scaled by the 0.5 sample factor they put every
+    // vertex-shader draw made with MULTISAMPLERENDERTARGETMODE on (dust, smoke, glowing eyes: vhash
+    // 1C3376...) at half its position, toward the top-left corner (sessions 012/013: c-38 160,-120 on a
+    // 640x480 target and viewport).
+    float hw = v.w * 0.5f, hh = v.h * 0.5f;
     g_state.reserved_viewport_constants = !g_own_constants;
     if (!g_own_constants) {
         g_state.vsc[kViewportScale] = {hw * g_view_scale, -hh * g_view_scale, (v.max_z - v.min_z) * g_state.zscale, 0};
-        g_state.vsc[kViewportOffset] = {v.x * sx + g_state.ss_offset_x + hw + offset,
-                                        v.y * sy + g_state.ss_offset_y + hh + offset, v.min_z * g_state.zscale, 0};
+        g_state.vsc[kViewportOffset] = {v.x + g_state.ss_offset_x + hw + offset,
+                                        v.y + g_state.ss_offset_y + hh + offset, v.min_z * g_state.zscale, 0};
     }
     // the viewport as the library's SetViewport stores it, for inlined readers
     if (XDK_CDevice_Viewport != xdk::kUnknown) {

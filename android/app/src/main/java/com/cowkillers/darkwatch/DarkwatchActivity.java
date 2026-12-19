@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -41,6 +42,7 @@ public class DarkwatchActivity extends SDLActivity {
     private UpdateChecker.Release update;  // a newer release not shown yet
     private final GameImporter importer = new GameImporter(this);
     private boolean importing;  // the file picker or the copy is up: nothing else is asked meanwhile
+    private WifiManager.MulticastLock multicast;
     private boolean checking;   // a check asked from the menu is under way
 
     @Override
@@ -55,6 +57,17 @@ public class DarkwatchActivity extends SDLActivity {
             if (v != null) v.setOnCapturedPointerListener(DarkwatchActivity::onCapturedPointer);
         File own = getExternalFilesDir(null);
         if (own != null) new File(own, "assets").mkdirs();
+        // system link finds sessions by UDP broadcast, which most Wi-Fi drivers drop
+        // for an app that holds no multicast lock
+        try {
+            WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wifi != null) {
+                multicast = wifi.createMulticastLock("darkwatch-systemlink");
+                multicast.setReferenceCounted(false);
+                multicast.acquire();
+            }
+        } catch (Exception ignored) {
+        }
         // the startup update check lives in the launcher now (LauncherActivity);
         // this activity only answers a check asked from the game's options menu
     }
@@ -347,5 +360,11 @@ public class DarkwatchActivity extends SDLActivity {
                         Uri.parse("package:" + getPackageName())));
             }
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (multicast != null && multicast.isHeld()) multicast.release();
+        super.onDestroy();
     }
 }

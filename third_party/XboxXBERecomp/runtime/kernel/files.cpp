@@ -567,6 +567,7 @@ static void EnqueueIo(PendingIo request) {
     static Queue* queue = [] {
         auto* q = new Queue;
         std::thread([q] {
+            SetHostThreadName("file io");
             for (;;) {
                 PendingIo r;
                 {

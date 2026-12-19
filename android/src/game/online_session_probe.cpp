@@ -7,6 +7,7 @@
 #include "app/app.h"
 #include "online_session_url.h"
 #include "online_characters.h"
+#include "lan_mode.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -56,6 +57,9 @@ struct Probe {
     bool registered_channels = false;
     bool participant_attempted = false;
     bool campaign = false, title_online = false;
+    bool launcher = false;
+    std::atomic<unsigned> members{0};
+    std::atomic<bool> failed{false};  // android: started from the launcher's Host/Join window, a person waits for a partner
     bool position_interval_owned = false;
     bool receive_delay_owned = false;
     bool position_error_checked = false, position_error_owned = false;
@@ -87,7 +91,8 @@ constexpr uint32_t kPositionError[][3] = {
     {0x4AD468, 0x3C23D70B, 0x3A23D70B}, {0x4AD46C, 0x3BEBEDFA, 0x39EBEDFA},
     {0x4AD470, 0x3AA9DE8A, 0x38A9DE8A}, {0x4AD484, 0x3F800000, 0x3D800000},
 };
-bool Enabled() {
+// the PC test harness: environment, fixed for the run
+bool EnvEnabled() {
     static const bool enabled = [] {
         const char* path = std::getenv("DARKWATCH_ONLINE_SESSION_PROBE");
         const int role = app::Instance();
@@ -101,6 +106,9 @@ bool Enabled() {
     }();
     return enabled;
 }
+// android: the menu's COOPERATIVE LAN window starts a session while the game runs
+std::atomic<bool> g_lan_started{false};
+bool Enabled() { return g_lan_started.load(std::memory_order_acquire) || EnvEnabled(); }
 bool Span(const uint8_t* base, uint64_t at, uint32_t size) {
     if (base != kernel::g_base || !at || !size || at + size > (uint64_t(1) << 32)) return false;
     for (auto page = at & ~uint64_t(mem::kPage - 1); page < at + size; page += mem::kPage)
@@ -170,7 +178,7 @@ void Record(const char* event, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
         static_cast<long long>(ms), probe.role, event, a, b, c);
     std::fflush(probe.log);
 }
-void Phase(int phase) { probe.phase = phase; probe.changed = Clock::now(); }
+void Phase(int phase) { if (phase == 7) probe.failed = true; probe.phase = phase; probe.changed = Clock::now(); }
 uint32_t ActorTokenHash(const uint8_t* base, uint64_t at) {
     const auto token = Word(base, at);
     if (!token || token > 0xFFFFFFFDu) return 0;
@@ -370,7 +378,10 @@ template<class Invoke> bool PrepareCampaignTitle(Invoke& invoke, uint8_t* base, 
 template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, uint8_t* base, double age) {
     const auto loader = Word(base, 0x4ACFBC);
     // The run script owns the loaded game's deadline; disabling its hooks mid-game is unsafe.
-    if (!probe.loading && age > 180) {
+    // a host from the launcher waits for its partner as long as it takes; only a session already
+    // underway (both in) times out
+    uint16_t members = 0; Read(base, uint64_t(Word(base, Word(base, 0x4B0864))) + 0x88, members);
+    if (!probe.loading && age > 180 && !(probe.launcher && !probe.campaign_stage && members < 2)) {
         Record("campaign-timeout", probe.campaign_stage, Word(base, uint64_t(loader) + 8));
         Phase(7); return;
     }
@@ -530,7 +541,7 @@ void Step(const X86Context& ctx, uint8_t* base) {
             const auto result = invoke(0x2114CE, 0, {address, kid, key, probe.scratch});
             Record("join-return", result & 255, Word(base, uint64_t(owner) + 0x18));
             if (!(result & 255)) Phase(7);
-        } else if (age > (probe.campaign ? 120 : 30)) { Record("discovery-timeout", probe.queries); Phase(7); }
+        } else if (age > (probe.launcher ? 600 : probe.campaign ? 120 : 30)) { Record("discovery-timeout", probe.queries); Phase(7); }
         else if (!probe.queries || std::chrono::duration<double>(now - probe.query).count() >= 2) {
             { std::lock_guard lock(probe.mutex); probe.discovered.clear(); }
             invoke(0x2E9570, probe.lan); probe.query = now; ++probe.queries;
@@ -616,6 +627,7 @@ void Step(const X86Context& ctx, uint8_t* base) {
             }
             invoke(0x16A530, iterator);
             Record("membership-count", count, valid, invoke(0x186A30, 0) & 255);
+            probe.members = count;
             const auto data = Word(base, Word(base, 0x4B0864));
             uint16_t locals = 0, total = 0;
             Read(base, 0x4B08A8, locals); Read(base, uint64_t(data) + 0x88, total);
@@ -1131,5 +1143,42 @@ X86_FUNC(sub_0016E530) {
 X86_FUNC(sub_0016EEC0) {
     if (Enabled() && probe.creating) Record("create-error", Word(base, uint64_t(ctx.esp) + 12));
     __imp__sub_0016EEC0(ctx, base);
+}
+
+// android: COOPERATIVE LAN from the Select Mode popup
+bool DarkwatchLanStart(int role) {
+    if ((role != 1 && role != 2) || EnvEnabled()) return false;
+    if (g_lan_started.load() && probe.phase != 9) return false;  // one session at a time
+    {
+        std::lock_guard lock(probe.mutex);
+        if (probe.log) std::fclose(probe.log);
+        const auto path = darkwatch::lan::LogDir() / (role == 1 ? "lan-host.jsonl" : "lan-join.jsonl");
+        probe.log = std::fopen(path.c_str(), "wb");
+        if (!probe.log) return false;
+        probe.discovered.clear();
+        probe.records = 0;
+    }
+    probe.role = role; probe.campaign = true; probe.launcher = true;
+    probe.participant_attempted = false; probe.registered_channels = false;
+    probe.campaign_stage = 0; probe.queries = 0; probe.completion = -1;
+    probe.loading = false; probe.title_online = false; probe.participant = 0;
+    probe.started = probe.changed = Clock::now();
+    probe.failed = false; probe.members = 0;
+    probe.phase = 0;
+    g_lan_started.store(true, std::memory_order_release);
+    return true;
+}
+// 0 idle, 1 creating/publishing, 2 searching, 3 joining, 5 in session (members = players in), 7-8 leaving,
+// 9 ended; loading once the campaign starts
+void DarkwatchLanStatus(int& phase, unsigned& members, bool& loading, bool& failed) {
+    phase = g_lan_started.load() ? probe.phase.load() : 0;
+    members = probe.members.load();
+    loading = probe.loading.load();
+    failed = probe.failed.load();
+}
+void DarkwatchLanCancel() {
+    if (!g_lan_started.load() || probe.loading.load()) return;
+    const int phase = probe.phase.load();
+    if (phase >= 1 && phase <= 5) { probe.phase = 7; probe.changed = Clock::now(); }
 }
 #endif

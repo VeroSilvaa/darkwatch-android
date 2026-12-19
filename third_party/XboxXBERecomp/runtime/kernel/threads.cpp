@@ -258,3 +258,7 @@ bool RunApcs(Thread& t) {
 }
 
 }  // namespace kernel
+
+namespace kernel {
+void SetHostThreadName(const char* name) { NameHostThread(name); }
+}  // namespace kernel

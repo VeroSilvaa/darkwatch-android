@@ -122,6 +122,8 @@ public class LauncherActivity extends Activity {
         TextView version = findViewById(R.id.launcher_version);
         File game = GameFolders.findGame(this);
         status.setText(game == null ? R.string.launcher_game_missing : R.string.launcher_game_found);
+        // import only while there is no game to play
+        findViewById(R.id.button_import).setVisibility(game == null ? View.VISIBLE : View.GONE);
         version.setText(getString(R.string.launcher_version, UpdateChecker.installedVersion(this)));
     }
 
@@ -599,4 +601,6 @@ public class LauncherActivity extends Activity {
         TouchLayout.restoreDefault(this);
         Toast.makeText(this, R.string.opt_reset_done, Toast.LENGTH_SHORT).show();
     }
+
+
 }

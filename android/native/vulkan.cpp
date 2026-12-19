@@ -1413,6 +1413,14 @@ private:
 
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     VkFormat swap_fmt_ = VK_FORMAT_B8G8R8A8_UNORM;
+    // android: the 30 s automatic screenshot (native/screenshot.cpp)
+    Buffer shot_buf_;
+    VkDeviceSize shot_size_ = 0;
+    uint32_t shot_w_ = 0, shot_h_ = 0;
+    bool shot_bgra_ = false, shot_pending_ = false;
+    float shown_aspect_ = 16.0f / 9.0f;  // the game picture's shape on screen, letterbox excluded
+    std::chrono::steady_clock::time_point shot_last_ = std::chrono::steady_clock::now();
+    void QueueShot(Target& t);
     VkExtent2D swap_extent_{};
     std::vector<VkImage> swap_images_;
     std::vector<VkImageView> swap_views_;
@@ -3869,6 +3877,48 @@ bool VulkanBackend::GlowComposite(const State& s, const DrawTextures& stages) co
     return false;
 }
 
+// v30 diagnostic: `fx:` — lights, dust and smoke drawn off their place (screenshots, session 005: glows and
+// smoke up and left of the riders, the same in 4:3). One present is logged in full right after each automatic
+// screenshot, so every line ties to a picture. For every 3D draw of that present: the camera the fixed-function
+// transforms give (position and forward from the view matrix), the projection, the world translation, the
+// vertex shader's c0..c3 (where the game's own shaders keep world*view*projection), and two screen boxes in
+// guest pixels: ff= through world*view*projection, vs= through c0..c3. Blended draws without depth writes
+// (particles, glows, smoke) log as kind=fx, the rest as kind=solid (capped). Logging only.
+static bool g_fx_frame = false;
+static uint32_t g_fx_lines = 0, g_fx_solid = 0, g_fx_seq = 0;
+static bool FxVsBbox(const State& s, const Assembled& a, int& x0, int& y0, int& x1, int& y1) {
+    if (a.pretransformed || !a.vertex_count || !a.buffer_count) return false;
+    const auto& c0 = s.vsc[96]; const auto& c1 = s.vsc[97]; const auto& c3 = s.vsc[99];
+    const VertexElement& e = a.elements[0];
+    const VertexBuffer& vb = a.buffers[e.buffer < a.buffer_count ? e.buffer : 0];
+    const bool regs = !a.vertices.empty();
+    if (!regs && (!vb.src || !vb.stride || uint32_t(e.offset) + 12 > vb.stride ||
+                  uint64_t(a.vertex_count) * vb.stride > vb.bytes ||
+                  (e.format != DXGI_FORMAT_R32G32B32A32_FLOAT && e.format != DXGI_FORMAT_R32G32B32_FLOAT)))
+        return false;
+    uint32_t nregs = regs && a.buffers[0].stride ? a.buffers[0].stride / 16 : 0;
+    if (regs && (!nregs || e.offset % 16 || a.vertices.size() < size_t(a.vertex_count) * nregs * 4)) return false;
+    float mnx = 0, mny = 0, mxx = 0, mxy = 0;
+    bool any = false;
+    for (uint32_t v = 0; v < std::min(a.vertex_count, 256u); v++) {
+        float p[3];
+        if (regs) std::memcpy(p, &a.vertices[(size_t(v) * nregs + e.offset / 16) * 4], 12);
+        else std::memcpy(p, vb.src + size_t(v) * vb.stride + e.offset, 12);
+        const float cx = p[0] * c0[0] + p[1] * c0[1] + p[2] * c0[2] + c0[3];
+        const float cy = p[0] * c1[0] + p[1] * c1[1] + p[2] * c1[2] + c1[3];
+        const float cw = p[0] * c3[0] + p[1] * c3[1] + p[2] * c3[2] + c3[3];
+        if (!(cw > 1e-6f) || !std::isfinite(cx) || !std::isfinite(cy)) continue;
+        const float sx = (cx / cw + 1.0f) * 0.5f * float(s.viewport.w) + float(s.viewport.x);
+        const float sy = (1.0f - cy / cw) * 0.5f * float(s.viewport.h) + float(s.viewport.y);
+        if (!std::isfinite(sx) || !std::isfinite(sy)) continue;
+        if (!any) { mnx = mxx = sx; mny = mxy = sy; any = true; }
+        else { mnx = std::min(mnx, sx); mny = std::min(mny, sy); mxx = std::max(mxx, sx); mxy = std::max(mxy, sy); }
+    }
+    if (!any) return false;
+    x0 = int(std::floor(mnx)); y0 = int(std::floor(mny)); x1 = int(std::ceil(mxx)); y1 = int(std::ceil(mxy));
+    return true;
+}
+
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     DiagWindowTick();  // v23: re-arm the time-windowed diagnostic budgets
     // v7 diagnostic: this draw's index within the current present (resets when
@@ -4040,6 +4090,83 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
 
+    // v32 diagnostic: the particle program (vhash 1C3376..., dust, smoke, glowing eyes) lands at half its
+    // guest position on screen (session 012: two glows at (330,354)/(311,353) drawn at (164,179)/(154,179)).
+    // Once a session: its translated source, the constants it can read and its first vertex, under `pvs:`.
+    if (sh.vh == 0x1C3376902D9AB513ull && !a.pretransformed) {
+        static bool dumped = false;
+        if (!dumped) {
+            dumped = true;
+            const std::string vs = VertexHlsl(s, a, sh);
+            LOGI("pvs: begin regs=%04X decode=%016llX bytes=%zu surf=%ux%u vp=%d,%d,%d,%d", unsigned(a.regs),
+                 (unsigned long long)a.decode, vs.size(), size.w, size.h, int(s.viewport.x), int(s.viewport.y),
+                 int(s.viewport.w), int(s.viewport.h));
+            const size_t body = vs.find("VIn i)");
+            for (size_t pos = body == std::string::npos ? 0 : body; pos < vs.size();) {
+                const size_t nl = vs.find('\n', pos);
+                std::string line = vs.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                if (line.find_first_not_of(' ') != std::string::npos && line != "    {" && line != "    }")
+                    LOGI("pvs: src %s", line.c_str());
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            for (int r = 0; r < 192; r++) {
+                const auto& v = s.vsc[size_t(r)];
+                if (v[0] || v[1] || v[2] || v[3])
+                    LOGI("pvs: c[%d] (c%d) = %.5g %.5g %.5g %.5g", r, r - 96, v[0], v[1], v[2], v[3]);
+            }
+            if (!a.vertices.empty() && a.buffer_count && a.buffers[0].stride >= 16) {
+                const uint32_t n = a.buffers[0].stride / 16;
+                for (uint32_t k = 0; k < n && k < 6; k++) {
+                    const float* f = &a.vertices[size_t(k) * 4];
+                    LOGI("pvs: v0 reg%u = %.5g %.5g %.5g %.5g", k, f[0], f[1], f[2], f[3]);
+                }
+            } else if (a.buffer_count && a.buffers[0].src && a.buffers[0].stride) {
+                const VertexBuffer& vb = a.buffers[0];
+                for (uint32_t off = 0; off + 4 <= vb.stride && off < 64; off += 16) {
+                    float f[4] = {};
+                    std::memcpy(f, vb.src + off, std::min<uint32_t>(16, vb.stride - off));
+                    LOGI("pvs: v0 +%u = %.5g %.5g %.5g %.5g", off, f[0], f[1], f[2], f[3]);
+                }
+                for (int r = 0; r < 16; r++)
+                    if ((a.regs >> r) & 1)
+                        LOGI("pvs: elem reg%d fmt=%u buf=%u off=%u", r, unsigned(a.elements[r].format),
+                             unsigned(a.elements[r].buffer), unsigned(a.elements[r].offset));
+            }
+            LOGI("pvs: end");
+        }
+    }
+
+    if (g_fx_frame && !s.presentation_overlay && g_fx_lines < 400) {
+        const bool fx = k.blend && !k.zwrite;
+        if (true) {
+            if (!fx) g_fx_solid++;
+            g_fx_lines++;
+            const float* V = s.transforms[kTsView].data();
+            const float* P = s.transforms[kTsProjection].data();
+            const float* W = s.transforms[kTsWorld].data();
+            // the camera: view = [R t], position = -t R^T, forward = third column
+            const float cx = -(V[12] * V[0] + V[13] * V[1] + V[14] * V[2]);
+            const float cy = -(V[12] * V[4] + V[13] * V[5] + V[14] * V[6]);
+            const float cz = -(V[12] * V[8] + V[13] * V[9] + V[14] * V[10]);
+            char ffb[48] = "-", vsb[48] = "-";
+            int x0, y0, x1, y1;
+            if (a.pretransformed ? GhostPretransBbox(a, x0, y0, x1, y1) : Ghost3dBbox(s, a, x0, y0, x1, y1))
+                std::snprintf(ffb, sizeof(ffb), "%d,%d,%d,%d", x0, y0, x1, y1);
+            if (FxVsBbox(s, a, x0, y0, x1, y1)) std::snprintf(vsb, sizeof(vsb), "%d,%d,%d,%d", x0, y0, x1, y1);
+            const auto& c0 = s.vsc[96]; const auto& c3 = s.vsc[99];
+            LOGI("fx: f=%u d=%u kind=%s pt=%d zw=%u prog=%d fixed=%d vh=%016llX tex=%08X %ux%u topo=%u v=%u blend=%u/%u zen=%u "
+                 "cam=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) proj=%.3f,%.3f,%.3f,%.3f,%.3f,%.3f world=(%.2f,%.2f,%.2f) "
+                 "c0=(%.3f,%.3f,%.3f,%.3f) c3=(%.3f,%.3f,%.3f,%.3f) vp=%d,%d,%d,%d ff=%s vs=%s",
+                 g_fx_seq, my_draw, fx ? "fx" : "solid", int(a.pretransformed), k.zwrite, int(sh.prog), int(sh.fixed_transform),
+                 (unsigned long long)sh.vh, stages.tex_addr[0], stages.tex_w[0], stages.tex_h[0],
+                 uint32_t(a.topology), a.vertex_count, k.src, k.dst, k.zen,
+                 cx, cy, cz, V[2], V[6], V[10], P[0], P[5], P[8], P[9], P[12], P[13], W[12], W[13], W[14],
+                 c0[0], c0[1], c0[2], c0[3], c3[0], c3[1], c3[2], c3[3],
+                 int(s.viewport.x), int(s.viewport.y), int(s.viewport.w), int(s.viewport.h), ffb, vsb);
+        }
+    }
+
     // v19 diagnostic: `ghost: draw` — log every draw that can put pixels
     // in the ghost region (guest coords x < 45% of the render-target
     // width, y < 50% of its height; the target is 640x480 in-game, so the
@@ -4151,7 +4278,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                     std::snprintf(atail, sizeof(atail), "bbox=%d,%d,%d,%d", vx0, vy0, vx1, vy1);
                 }
             }
-        } else if (k.zwrite == 0 || (stages.tex_w[0] >= 256 && stages.tex_h[0] >= 256)) {
+        } else if (k.zwrite == 0 || s.weapon_pass || (stages.tex_w[0] >= 256 && stages.tex_h[0] >= 256)) {
+            // v30: every hands/weapon draw too: the stain escapes the blood multiply like the gun does
             ahit = true;
             std::snprintf(atail, sizeof(atail), "3d=1");
         }
@@ -4177,7 +4305,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                 const char* sk = aim_skip_np ? (aim_skip_bb ? "NP+BB" : "NP")
                                              : (aim_skip_bb ? "BB" : "-");
                 size_t alen = std::strlen(atail);
-                std::snprintf(atail + alen, sizeof(atail) - alen, " skip=%s", sk);
+                std::snprintf(atail + alen, sizeof(atail) - alen, " skip=%s wp=%d", sk, int(s.weapon_pass));
             }
             LOGI("aim: draw tex=%016llX view=%016llX texwh=%ux%u rt=%u vhash=%016llX phash=%016llX blend=%u/%u/%u/%u wmask=%x zen=%u zf=%u zw=%u vp=%d,%d,%d,%d scissor=%d draw=%u pretrans=%d %s",
                  (unsigned long long)stages.tex_addr[0], (unsigned long long)(uintptr_t)stages.view[0],
@@ -4531,6 +4659,7 @@ void VulkanBackend::DrawFrame(Target* t, uint32_t index) {
     float aspect = game::Aspect();
     float w = float(swap_extent_.width), h = float(swap_extent_.height);
     float vw = std::min(w, h * aspect), vh = vw / aspect;
+    shown_aspect_ = vw / vh;
     uint32_t filter = std::min(game::Opt().screen_filter, 8u);
     uint32_t crt = filter <= 2 ? filter : 0;
     bool fxaa = game::Opt().anti_aliasing == 1, ssaa = game::Opt().anti_aliasing == 2;
@@ -4715,6 +4844,33 @@ void VulkanBackend::SavePipelineCache() {
     cache_saved_ = size;
 }
 
+void VulkanBackend::QueueShot(Target& t) {
+    shot_last_ = std::chrono::steady_clock::now();
+    const VkFormat f = t.img.fmt;
+    const bool bgra = f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+    const bool rgba = f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB;
+    if ((!bgra && !rgba) || t.img.depth || !t.img.w || !t.img.h) {
+        LOG_FIRST(2, "shot: frame format %d not captured", int(f));
+        return;
+    }
+    const VkDeviceSize size = VkDeviceSize(t.img.w) * t.img.h * 4;
+    if (size > shot_size_) {
+        if (shot_buf_.buf) Destroy(shot_buf_);
+        shot_size_ = 0;
+        if (!CreateBuffer(shot_buf_, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) || !shot_buf_.mem.map) return;
+        shot_size_ = size;
+    }
+    const VkImageLayout was = t.img.layout;
+    Transition(t.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c{};
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.imageExtent = {t.img.w, t.img.h, 1};
+    vkCmdCopyImageToBuffer(Cb(), t.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot_buf_.buf, 1, &c);
+    if (was != VK_IMAGE_LAYOUT_UNDEFINED) Transition(t.img, was);
+    shot_w_ = t.img.w; shot_h_ = t.img.h; shot_bgra_ = bgra;
+    shot_pending_ = true;
+}
+
 void VulkanBackend::Present(const Surface& front) {
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
@@ -4724,9 +4880,23 @@ void VulkanBackend::Present(const Surface& front) {
     bool shown = AcquireImage(index);
     if (shown) {
         present_index_ = index;
+        if (t && std::chrono::steady_clock::now() - shot_last_ >= std::chrono::seconds(15)) QueueShot(*t);
         DrawFrame(t, index);
     }
     Submit(false, shown);
+    // v30: the present after the screenshot's is the one `fx:` logs (one frame, ~33 ms, after the picture)
+    if (g_fx_frame) { LOGI("fx: end f=%u lines=%u", g_fx_seq, g_fx_lines); g_fx_frame = false; }
+    if (shot_pending_) {
+        g_fx_frame = true; g_fx_lines = 0; g_fx_solid = 0; g_fx_seq++;
+        // once every 30 s: wait for this frame's copy, then hand the pixels to the encoder thread
+        shot_pending_ = false;
+        vkQueueWaitIdle(queue_);
+        if (shot_buf_.mem.map) {
+            std::vector<uint8_t> px(shot_buf_.mem.map, shot_buf_.mem.map + size_t(shot_w_) * shot_h_ * 4);
+            LOGI("fx: shot f=%u", g_fx_seq);
+            shot::Save(std::move(px), shot_w_, shot_h_, shot_bgra_, shown_aspect_);
+        }
+    }
     present_value_[presents_ % (kFrames + 1)].store(value_);
     if (shown) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -4756,6 +4926,7 @@ void VulkanBackend::Present(const Surface& front) {
     vkResetCommandPool(dev_, next.pool, 0);
     Begin();
     ReleaseOldTextures();
+    perf::Frame();
     fps_n_++;
     auto now = std::chrono::steady_clock::now();
     double el = std::chrono::duration<double>(now - fps_t_).count();

@@ -104,6 +104,7 @@ void InitKernelData() {
     W32(DataAddress(157), 10000);  // 1 ms in 100 ns units
     // the start of the clock
     std::thread([] {
+        SetHostThreadName("clock");
         auto start = std::chrono::steady_clock::now();
         for (;;) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();

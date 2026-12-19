@@ -141,22 +141,15 @@ void NewFrame(float width, float height) {
         ImGuiKey key;
         SDL_GamepadButton button;
     };
+    // d-pad, left stick, A and B reach ImGui once, through the game's menu (PadNavigation in
+    // src/game/graphics.cpp, from the pad the game polls). Fed here too, a press arrived twice a few
+    // frames apart and the stick moved both the d-pad and the stick keys: one press skipped rows.
     constexpr Map kMap[] = {
         {ImGuiKey_GamepadStart, SDL_GAMEPAD_BUTTON_START},       {ImGuiKey_GamepadBack, SDL_GAMEPAD_BUTTON_BACK},
-        {ImGuiKey_GamepadFaceDown, SDL_GAMEPAD_BUTTON_SOUTH},    {ImGuiKey_GamepadFaceRight, SDL_GAMEPAD_BUTTON_EAST},
         {ImGuiKey_GamepadFaceLeft, SDL_GAMEPAD_BUTTON_WEST},     {ImGuiKey_GamepadFaceUp, SDL_GAMEPAD_BUTTON_NORTH},
-        {ImGuiKey_GamepadDpadLeft, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {ImGuiKey_GamepadDpadRight, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
-        {ImGuiKey_GamepadDpadUp, SDL_GAMEPAD_BUTTON_DPAD_UP},    {ImGuiKey_GamepadDpadDown, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
         {ImGuiKey_GamepadL1, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER},  {ImGuiKey_GamepadR1, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
     };
     for (const Map& m : kMap) io.AddKeyEvent(m.key, SDL_GetGamepadButton(pad, m.button));
-    auto stick = [&](ImGuiKey neg, ImGuiKey pos, SDL_GamepadAxis a) {
-        float v = SDL_GetGamepadAxis(pad, a) / 32767.0f;
-        io.AddKeyAnalogEvent(neg, v < -0.3f, v < -0.3f ? -v : 0);
-        io.AddKeyAnalogEvent(pos, v > 0.3f, v > 0.3f ? v : 0);
-    };
-    stick(ImGuiKey_GamepadLStickLeft, ImGuiKey_GamepadLStickRight, SDL_GAMEPAD_AXIS_LEFTX);
-    stick(ImGuiKey_GamepadLStickUp, ImGuiKey_GamepadLStickDown, SDL_GAMEPAD_AXIS_LEFTY);
 }
 
 }  // namespace ui
