@@ -8,6 +8,7 @@
 #include "online_session_url.h"
 #include "online_characters.h"
 #include "lan_mode.h"
+#include "core/log.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -32,6 +33,7 @@ X86_EXTERN_FUNC(__imp__sub_001C1799);
 X86_EXTERN_FUNC(__imp__sub_000C326C);
 X86_EXTERN_FUNC(__imp__sub_000C591E);
 X86_EXTERN_FUNC(__imp__sub_001EB3D6);
+X86_EXTERN_FUNC(__imp__sub_002057AC);
 X86_EXTERN_FUNC(__imp__sub_000CBA42);
 X86_EXTERN_FUNC(__imp__sub_0005FC3B);
 X86_EXTERN_FUNC(__imp__sub_000C244F);
@@ -80,9 +82,13 @@ struct Probe {
     uint32_t scratch = 0, thread = 0, manager = 0, participant = 0;
     std::atomic<uint32_t> lan{0};
     Clock::time_point started{}, changed{}, query{}, sampled{};
-    Clock::time_point movie_sampled{}, actors_sampled{};
+    Clock::time_point movie_sampled{}, actors_sampled{}, wait_sampled{};
+    uint32_t wait_pending = 0; unsigned wait_stuck = 0;
     std::mutex mutex;
     std::string discovered;
+    std::atomic<bool> start_requested{false}, lobby_ready{false}, had_peer{false}, peer_lost{false};
+    std::string local_name, peer_name;  // android: the profile names shown in the LAN window, under mutex
+    Clock::time_point names_sampled{};
 };
 Probe probe;
 constexpr uint32_t kBlendFloors[] = {0x4AD45C, 0x4AD440}; // Position and rotation.
@@ -170,6 +176,26 @@ bool String(const uint8_t* base, uint32_t at, std::string& out) {
     }
     return false;
 }
+// android: a native string reference: [ref] -> {u16 count, chars}
+std::string RefText(const uint8_t* base, uint32_t at) {
+    std::string out;
+    const auto data = Word(base, at);
+    if (!data || !String(base, data + 2, out) || out.size() > 32) out.clear();
+    return out;
+}
+// the player records at game+40 (count +10, data +14, 0x130 each, slot at +10C)
+uint32_t PlayerRecord(const uint8_t* base, uint32_t game, uint32_t slot) {
+    uint16_t count = 0;
+    if (!game || !Read(base, uint64_t(game) + 0x50, count) || count > 4) return 0;
+    const auto data = Word(base, uint64_t(game) + 0x54);
+    if (!Span(base, data, uint64_t(count) * 0x130)) return 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (Word(base, uint64_t(data) + i * 0x130 + 0x10C) == slot) return data + i * 0x130;
+    return 0;
+}
+std::atomic<uint32_t> g_manager_updates{0};
+uint32_t g_manager_driven = 0;
+bool g_manager_drive = false;
 void Record(const char* event, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
     std::lock_guard lock(probe.mutex);
     if (probe.records++ >= (probe.campaign ? 32768u : 256u)) return;
@@ -178,7 +204,13 @@ void Record(const char* event, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
         static_cast<long long>(ms), probe.role, event, a, b, c);
     std::fflush(probe.log);
 }
-void Phase(int phase) { if (phase == 7) probe.failed = true; probe.phase = phase; probe.changed = Clock::now(); }
+void Phase(int phase) {
+    if (phase == 7) probe.failed = true;
+    // android: the session ends after both were in: tell this player the other is gone
+    if (phase >= 7 && probe.had_peer.exchange(false)) probe.peer_lost = true;
+    if (phase >= 7) darkwatch::lan::Advertise(false);  // the lobby is over
+    probe.phase = phase; probe.changed = Clock::now();
+}
 uint32_t ActorTokenHash(const uint8_t* base, uint64_t at) {
     const auto token = Word(base, at);
     if (!token || token > 0xFFFFFFFDu) return 0;
@@ -429,6 +461,11 @@ template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, 
                 !String(base, Word(base, roster + 0x44 + slot * 4), roster_name) || participant_name != roster_name) return;
         }
         if (probe.role == 1 && !(invoke(0x1C29E4, 0) & 255)) return;
+        // android: the host starts the campaign by its INICIAR button, not as soon as the client is in
+        if (probe.role == 1 && !probe.start_requested.load()) {
+            if (!probe.lobby_ready.exchange(true)) Record("campaign-lobby-ready");
+            return;
+        }
         Record("campaign-roster-ready", Word(base, roster + 0x2C), Word(base, stats + 0x2C), Word(base, roster + 0xCC));
         if (probe.role == 1) {
             invoke(0xFACAA, pm);
@@ -448,6 +485,7 @@ template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, 
         Record("campaign-countdown-complete", Word(base, record + 0x10C), Word(base, record + 0x114), Word(base, game + 0x4C));
         invoke(0xF9409, pm);
         probe.loading = true; probe.campaign_stage = 3;
+        darkwatch::lan::Advertise(false);
         invoke(0xC58BB, loader, {game, probe.scratch + 1100, 0});
         Record("campaign-load-requested", Word(base, loader + 8), Word(base, loader + 0xC));
     }
@@ -457,6 +495,40 @@ template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, 
             probe.loader_state = state;
             Record("campaign-loader-state", state, Word(base, loader + 0xC), Word(base, loader + 0x70));
             if (state == 5) Record("campaign-gameplay-counts", Word(base, game + 0x44), Word(base, game + 0x4C), Word(base, game + 0xEC));
+        }
+        if (state == 4 && g_manager_drive) {
+            // nobody runs the sound manager's frame on this path: run it here, as the frame loop would
+            const auto manager = Word(base, 0x4AD2FC);
+            if (manager && Word(base, manager) == 0x43E4B0) { invoke(0x2057AC, manager); ++g_manager_driven; }
+        }
+        if (state != 4) g_manager_drive = false;
+        if (state == 4) {
+            // android: what loader state 4 waits on before gameplay (C59F2): the loading screen ([4AC114]+2C
+            // reaching 3 once the stream queue at [4B4F80] is idle) and the screen object's +70
+            const auto now = Clock::now();
+            if (std::chrono::duration<double>(now - probe.wait_sampled).count() >= 2) {
+                probe.wait_sampled = now;
+                const auto screen = Word(base, 0x4AC114), stream = Word(base, 0x4B4F80), ui = Word(base, loader + 0x14);
+                Record("campaign-wait-screen", screen ? Word(base, uint64_t(screen) + 0x2C) : ~0u,
+                       screen ? uint32_t(base[screen + 0x3D]) | uint32_t(base[screen + 0x3E]) << 8 : ~0u,
+                       ui ? Word(base, uint64_t(ui) + 0x70) : ~0u);
+                const auto pending = stream ? Word(base, uint64_t(stream) + 0x20) : 0;
+                Record("campaign-wait-stream", pending, stream ? Word(base, uint64_t(stream) + 0x24) : ~0u, Word(base, loader + 0xC) | Word(base, loader + 0x70) << 8);
+                if (pending && Span(base, pending, 0x20))
+                    Record("campaign-wait-request", Word(base, pending), Word(base, uint64_t(pending) + 4), Word(base, uint64_t(pending) + 8));
+                // the sound manager's frame (2057AC, vtable 43E4B0 +14) runs the stream queue; count who reaches it
+                Record("campaign-wait-updates", g_manager_updates.exchange(0), g_manager_driven);
+                // the movie played inside the load leaves its stream request in flight on a LAN campaign, and the
+                // loading screen waits for an idle queue forever: past 6 s unchanged, drop it as 20CD2E does
+                // for a request that fails
+                if (pending && pending == probe.wait_pending) {
+                    if (++probe.wait_stuck >= 2 && !g_manager_drive) {
+                        g_manager_drive = true;
+                        Record("campaign-wait-drive-manager", pending, Word(base, pending));
+                        LOGI("lan: stream request %08X stuck after the load; running the sound manager frame", pending);
+                    }
+                } else { probe.wait_pending = pending; probe.wait_stuck = 0; }
+            }
         }
         if (state == 5) {
             const bool owned = probe.position_error_owned;
@@ -586,7 +658,25 @@ void Step(const X86Context& ctx, uint8_t* base) {
             const auto descriptor = probe.scratch + 256, name = probe.scratch + 288;
             const uint32_t fields[] = {local, 0x44574C41, 0, name, 0, 0};
             std::memcpy(base + descriptor, fields, sizeof(fields));
-            std::strcpy(reinterpret_cast<char*>(base + name), probe.role == 1 ? "DW_HOST" : "DW_JOIN");
+            // the profile the player made names this peer; the old fixed tags stay as the fallback
+            std::string profile_name;
+            {
+                const auto game = Word(base, 0x4AC9A0);
+                if (const auto record = PlayerRecord(base, game, 0)) {
+                    const auto first = RefText(base, record + 0x9C), second = RefText(base, record + 0x9C + 0xC);
+                    LOGI("lan: profile name candidates '%s' '%s'", first.c_str(), second.c_str());
+                    profile_name = !first.empty() ? first : second;
+                }
+                if (profile_name.empty()) profile_name = probe.role == 1 ? "DW_HOST" : "DW_JOIN";
+                if (profile_name.size() > 13) profile_name.resize(13);
+                // the title finds its player records by name (F983E): two peers with one name become one
+                // player, so the joining side always carries a mark of its own
+                if (probe.role == 2) profile_name += " 2";
+                std::lock_guard lock(probe.mutex);
+                probe.local_name = profile_name; probe.peer_name.clear();
+            }
+            if (probe.role == 1) darkwatch::lan::SetAdvertisedName(profile_name);
+            std::strcpy(reinterpret_cast<char*>(base + name), profile_name.c_str());
             const auto wrapper = invoke(0x24C546, 0, {8});
             if (!Span(base, wrapper, 8)) { Record("participant-allocation-failed"); Phase(7); return; }
             invoke(0x1C28BC, wrapper, {descriptor});
@@ -627,7 +717,9 @@ void Step(const X86Context& ctx, uint8_t* base) {
             }
             invoke(0x16A530, iterator);
             Record("membership-count", count, valid, invoke(0x186A30, 0) & 255);
+
             probe.members = count;
+            if (count >= 2) probe.had_peer = true;
             const auto data = Word(base, Word(base, 0x4B0864));
             uint16_t locals = 0, total = 0;
             Read(base, 0x4B08A8, locals); Read(base, uint64_t(data) + 0x88, total);
@@ -638,6 +730,12 @@ void Step(const X86Context& ctx, uint8_t* base) {
                     const auto wrapper = Word(base, uint64_t(list) + 4 * i);
                     const auto payload = Word(base, uint64_t(wrapper) + 4), object = Word(base, uint64_t(payload) + 0x54);
                     Record("participant-record", Word(base, uint64_t(object) + 0x2C), Word(base, uint64_t(object) + 0xC), wrapper == probe.participant);
+                    // android: the other player's profile name, as its participant carries it (+98)
+                    std::string text;
+                    if (wrapper != probe.participant && String(base, object + 0x98, text) && !text.empty() && text.size() <= 27) {
+                        std::lock_guard lock(probe.mutex);
+                        if (text != probe.peer_name) { probe.peer_name = text; LOGI("lan: peer name '%s'", text.c_str()); }
+                    }
                 }
             }
         }
@@ -691,6 +789,12 @@ X86_FUNC(sub_000CD3F8) {
 X86_FUNC(sub_001EB3D6) {
     const auto caller = Word(base, ctx.esp);
     __imp__sub_001EB3D6(ctx, base);
+    // android: 1EB3D6 is the movie's skip test (1EB5B2 stops the movie when it is true): a skip on either
+    // device skips on both, so neither waits in a movie the other has left
+    if (Enabled() && probe.campaign && probe.title_online && probe.phase == 5 && caller == 0x1EB5B2) {
+        if (ctx.eax & 255) { Record("campaign-movie-skip-local"); darkwatch::lan::SendSkip(); }
+        else if (darkwatch::lan::TakeRemoteSkip()) { Record("campaign-movie-skip-remote"); ctx.eax = (ctx.eax & ~0xFFu) | 1; }
+    }
     if (!Enabled() || !probe.campaign || !probe.title_online || !probe.loading || probe.phase != 5 ||
         !probe.thread_bound || ctx.thread_handle != probe.thread || probe.movie_pumping ||
         caller != 0x1EB5B2 || !Span(base, 0x4B7A41, 1) || !base[0x4B7A41] ||
@@ -1084,6 +1188,7 @@ X86_FUNC(sub_000C326C) {
     if (Enabled() && probe.campaign && probe.title_online) {
         const auto loader = Word(base, 0x4ACFBC);
         Record("campaign-native-abort", Word(base, ctx.esp), Word(base, uint64_t(loader) + 8), Word(base, uint64_t(loader) + 0x70));
+        if (probe.had_peer.exchange(false)) probe.peer_lost = true;
     }
     __imp__sub_000C326C(ctx, base);
     if (restore_timing) {
@@ -1164,6 +1269,12 @@ bool DarkwatchLanStart(int role) {
     probe.loading = false; probe.title_online = false; probe.participant = 0;
     probe.started = probe.changed = Clock::now();
     probe.failed = false; probe.members = 0;
+    probe.start_requested = false; probe.lobby_ready = false; probe.had_peer = false; probe.peer_lost = false;
+    { std::lock_guard lock(probe.mutex); probe.local_name.clear(); probe.peer_name.clear(); }
+    darkwatch::lan::SetAdvertisedName({});
+    darkwatch::lan::Advertise(role == 1);
+    darkwatch::lan::Signals(true);
+    if (role == 2) { std::lock_guard<std::recursive_mutex> ui(app::UiLock()); if (!app::Snapshot().join_ip.empty()) darkwatch::lan::SetPeer(app::Snapshot().join_ip); }
     probe.phase = 0;
     g_lan_started.store(true, std::memory_order_release);
     return true;
@@ -1176,9 +1287,25 @@ void DarkwatchLanStatus(int& phase, unsigned& members, bool& loading, bool& fail
     loading = probe.loading.load();
     failed = probe.failed.load();
 }
+void DarkwatchLanNames(std::string& local, std::string& peer) {
+    std::lock_guard lock(probe.mutex);
+    local = probe.local_name; peer = probe.peer_name;
+}
+bool DarkwatchLanTakePeerLost() { return probe.peer_lost.exchange(false); }
+void DarkwatchLanRequestStart() {
+    if (probe.role == 1 && probe.lobby_ready.load() && !probe.start_requested.exchange(true)) Record("campaign-start-requested");
+}
+bool DarkwatchLanStartRequested() { return probe.lobby_ready.load() && !probe.start_requested.load(); }
 void DarkwatchLanCancel() {
     if (!g_lan_started.load() || probe.loading.load()) return;
     const int phase = probe.phase.load();
     if (phase >= 1 && phase <= 5) { probe.phase = 7; probe.changed = Clock::now(); }
+}
+#endif
+
+#ifndef XBE_RELEASE
+X86_FUNC(sub_002057AC) {
+    ++g_manager_updates;
+    __imp__sub_002057AC(ctx, base);
 }
 #endif

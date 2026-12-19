@@ -4,6 +4,7 @@
 #include "kernel/memory.h"
 #include "kernel/kernel.h"
 #include "common/language.h"
+#include "core/log.h"
 #include <cstring>
 
 namespace {
@@ -100,5 +101,12 @@ void DarkwatchCoopLanChosen(X86Context& ctx, uint8_t* base) {
     uint32_t index;
     std::memcpy(&index, base + ctx.ebp + 8, 4);
     if (index != 2) return;
-    DarkwatchCoopLanOpen(DarkwatchCharacterMenuOwnerForLan(base));
+    // the popup is still up here, so Main is not the active page yet: EA939's this ([ebp-4], the
+    // pushed ecx) names the owner, and the window opens once the popup has gone
+    uint32_t owner = 0, type = 0;
+    if (mem::IsCommitted(ctx.ebp - 4)) std::memcpy(&owner, base + ctx.ebp - 4, 4);
+    if (!owner || !mem::IsCommitted(owner) || (std::memcpy(&type, base + owner, 4), type != 0x42A608))
+        owner = DarkwatchCharacterMenuOwnerForLan(base);
+    LOGI("lan: chosen from Select Mode, owner %08X type %08X", owner, type);
+    DarkwatchCoopLanOpen(owner);
 }

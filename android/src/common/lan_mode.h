@@ -1,6 +1,7 @@
 #pragma once
 #include <filesystem>
 #include <string>
+#include <vector>
 
 // android: COOPERATIVE LAN, two players, each on its own device and its own full screen.
 // The Select Mode popup's third option opens the window (graphics.cpp); the session itself
@@ -11,9 +12,29 @@ namespace darkwatch::lan {
 std::filesystem::path LogDir();
 // this device's Wi-Fi address, for the joining player to type; empty without one
 std::string LocalIp();
+// the lobby beacon, apart from the game's own system link: the host announces its profile name
+// once a second on UDP 9157 and the joining window lists who answers, so a player picks a name
+void Advertise(bool on);
+void SetAdvertisedName(const std::string& name);
+struct Host { std::string ip, name; };
+void Search(bool on);
+std::vector<Host> Hosts();
+// the other device, for direct signals (the joiner's chosen host; the host learns it from the search)
+void SetPeer(const std::string& ip);
+// signals beside the game's own link (UDP 9158): a movie skipped on one device skips it on the other
+void Signals(bool on);
+void SendSkip();
+bool TakeRemoteSkip();
 }
 
 // role 1 hosts, 2 joins (at app::Settings::join_ip, or by broadcast when it is empty)
 bool DarkwatchLanStart(int role);
 void DarkwatchLanStatus(int& phase, unsigned& members, bool& loading, bool& failed);
 void DarkwatchLanCancel();
+// profile names: this device's and the other player's, once the session knows them
+void DarkwatchLanNames(std::string& local, std::string& peer);
+// host only: begin the campaign once the client is in (the INICIAR button)
+void DarkwatchLanRequestStart();
+bool DarkwatchLanStartRequested();
+// once: the session ended after both players were in (the other device failed or left)
+bool DarkwatchLanTakePeerLost();

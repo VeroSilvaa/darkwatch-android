@@ -83,6 +83,7 @@ thread_local uint32_t t_error = 0;
 
 std::atomic<uint32_t> g_remote{0};  // the last public address a packet came from
 std::mutex g_nat_lock;
+std::vector<uint32_t> g_lan_peers;  // android: LAN addresses that have reached us, under g_nat_lock
 std::unordered_map<uint64_t, uint16_t> g_nat;  // (peer address, our port) -> the port its packets come from
 std::vector<uint32_t> g_public;                // public addresses packets came from, the latest last
 constexpr size_t kMaxPublic = 8;
@@ -164,7 +165,21 @@ uint32_t Fail(int err) {
 }
 int HostError() {
     int e = WSAGetLastError();
+    if (e == WSAECONNRESET) LOG_FIRST(20, "xnet: port unreachable reply (an earlier send hit a closed port)");
     return e == WSAECONNRESET ? WSAEWOULDBLOCK : e;  // a port unreachable reply from an earlier send
+}
+// android: the first datagrams of each flow, and then every power of ten, so a lost join shows where it stops
+void Traffic(const char* dir, uint32_t sock, const sockaddr_in& peer, int len) {
+    static std::mutex m;
+    static std::unordered_map<uint64_t, uint32_t> counts;
+    uint32_t n;
+    {
+        std::lock_guard<std::mutex> lock(m);
+        if (counts.size() > 256) return;
+        n = ++counts[uint64_t(peer.sin_addr.s_addr) << 32 | uint64_t(ntohs(peer.sin_port)) << 16 | (sock & 0x7FFF) << 1 | (dir[0] == 's')];
+    }
+    if (n <= 4 || n == 10 || n == 100 || n == 1000 || n == 10000)
+        LOGI("xnet: %s %X %s %d bytes (#%u)", dir, sock, Addr(peer).c_str(), len, n);
 }
 
 Socket Find(uint32_t sock) {
@@ -217,7 +232,17 @@ int Recv(uint32_t sock, SOCKET s, const std::vector<Span>& spans, uint32_t from,
         done += c;
     }
     if (done < n) LOG_FIRST(10, "xnet: %d byte datagram cut to %d", n, done);
+    Traffic("recv", sock, src, n);
     uint32_t peer = src.sin_addr.s_addr;
+    if (peer != g_local && Private(peer) && (ntohl(peer) >> 24) != 127) {
+        // android: a LAN peer, for the broadcasts below to reach it directly as well
+        std::lock_guard<std::mutex> lock(g_nat_lock);
+        if (std::find(g_lan_peers.begin(), g_lan_peers.end(), peer) == g_lan_peers.end()) {
+            g_lan_peers.push_back(peer);
+            if (g_lan_peers.size() > 4) g_lan_peers.erase(g_lan_peers.begin());
+            LOGI("xnet: LAN peer %s", Ip(peer).c_str());
+        }
+    }
     if (peer != g_local && !Private(peer)) {
         if (g_remote.exchange(peer) != peer) LOGI("xnet: peer %s", Addr(src).c_str());
         auto it = g_sockets.find(sock);
@@ -243,6 +268,11 @@ int SendOnce(SOCKET s, const uint8_t* data, int len, const sockaddr_in* to) {
         }
         {
             std::lock_guard<std::mutex> lock(g_nat_lock);
+            // a Wi-Fi broadcast reaches a phone in power save only now and then; a unicast is acknowledged
+            for (uint32_t peer : g_lan_peers) {
+                also.push_back(d);
+                also.back().sin_addr.s_addr = peer;
+            }
             for (uint32_t peer : g_public) {
                 also.push_back(d);
                 also.back().sin_addr.s_addr = peer;
@@ -268,6 +298,8 @@ int SendOnce(SOCKET s, const uint8_t* data, int len, const sockaddr_in* to) {
 }
 
 int Send(uint32_t sock, SOCKET s, const uint8_t* data, int len, const sockaddr_in* to) {
+    if (to) Traffic("send", sock, *to, len);
+    else LOG_FIRST(10, "xnet: send %X on its connected address, %d bytes", sock, len);
     int n = SendOnce(s, data, len, to);
     if (n < 0) LOG_FIRST(20, "xnet: send %X failed (%d)", sock, WSAGetLastError());
     return n;
