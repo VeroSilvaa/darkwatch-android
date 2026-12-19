@@ -9,6 +9,11 @@ namespace darkwatch::language {
 void Load(const void* table);
 void Save(void* table);
 bool Initialize(const std::filesystem::path& executable_directory);
+// android: copy the catalogues the APK carries (assets/language/<code>/language_text.bin) beside the game's
+// settings, where Initialize reads them; run before Initialize
+void InstallBundled(const std::filesystem::path& executable_directory);
+// the locale for the next start ("en", "pt-BR", ...); the change needs a restart
+void Request(const char* code);
 // Validated requested locale; a missing catalogue still falls back to English text.
 const char* Code();
 // Only a successfully loaded locale may supply optional localized game media.

@@ -1,5 +1,14 @@
 # Credits
 
+## This fork
+
+- **[CowKillers — darkwatch-android](https://github.com/CowKillers/darkwatch-android):**
+  the Android port this fork continues (v29, MIT, Copyright (c) 2026 Rangga
+  Casper); every credit below is theirs to keep.
+- **Veridiano Silva ([VeroSilvaa](https://github.com/VeroSilvaa)):** v3.10–3.11
+  — particle position fix, COOPERATIVE LAN menu, PT-BR bundling and menu
+  translations, UI and controller fixes, debug telemetry; made with Claude Code.
+
 ## The PC version this port is based on
 
 - **[linkssy2 — Darkwatch: Darker Edition](https://github.com/linkssy2/DarkwatchDarkerEdition):**

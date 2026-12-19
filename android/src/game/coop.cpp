@@ -3,6 +3,7 @@
 #include "cpu/x86_context.h"
 #include "kernel/memory.h"
 #include "kernel/kernel.h"
+#include "common/language.h"
 #include <cstring>
 
 namespace {
@@ -79,7 +80,10 @@ void DarkwatchCoopLanOption(X86Context& ctx, uint8_t* base) {
     X86Context call = ctx;
     const uint32_t scratch = ctx.esp - 0x100;  // label text and its owned reference, below the caller's frame
     std::memset(base + scratch, 0, 0x60);
-    std::memcpy(base + scratch, kLanLabel, sizeof(kLanLabel));
+    // the game's own option names come from the text catalogue; this literal follows the same language
+    constexpr char kLanLabelPt[] = "~COOPERATIVO LAN";
+    if (darkwatch::language::Portuguese()) std::memcpy(base + scratch, kLanLabelPt, sizeof(kLanLabelPt));
+    else std::memcpy(base + scratch, kLanLabel, sizeof(kLanLabel));
     const uint32_t ref = scratch + 0x40;
     call.esp = scratch - 0x10;
     call.ecx = ref;

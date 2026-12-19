@@ -1716,6 +1716,16 @@ void DarkwatchGraphicsUi(double fps) {
     ImGui::BeginChild("Graphics scroll", {938 * scale, 308 * scale + extra_height}, ImGuiChildFlags_NavFlattened);
     char text[96];
     SettingsLayout layout(scale);
+    layout.Section("LANGUAGE");
+    { MenuRow row("GAME TEXT", layout.Row(), scale);
+    // the catalogue loads at start: the choice is saved now and shown after a restart
+    int text_language = std::strcmp(language::Code(), "pt-BR") == 0 ? 1 : 0;
+    if (Choice("##game_text", &text_language, "English\0Português (Brasil)\0")) {
+        language::Request(text_language ? "pt-BR" : "en");
+        app::Save();
+    }
+    layout.Help("Menus, subtitles and in-game text. Restart the game to apply.");
+    }
     layout.Section("DISPLAY");
     { MenuRow row("DISPLAY MODE", layout.Row(), scale);
     int mode = int(g_draft.display_mode);

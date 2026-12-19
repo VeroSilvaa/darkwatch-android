@@ -23,3 +23,6 @@ out/
 *.log
 local.properties
 .DS_Store
+
+# the PT-BR fan text (HNNEWGAMES, no explicit redistribution license): bundled into release APKs only
+android/app/src/main/assets/language/

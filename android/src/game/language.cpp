@@ -7,6 +7,7 @@
 #include <map>
 #include <vector>
 #include <toml++/toml.hpp>
+#include <SDL3/SDL.h>
 #include "language_portuguese.h"
 #include "language_french.h"
 #include "language_german.h"
@@ -417,7 +418,43 @@ void Load(const void* table) {
     const auto code = t ? (*t)["language"]["text"].value_or(std::string{}) : std::string{};
     requested = code == "es" ? Locale::Spanish : code == "pt-BR" ? Locale::Portuguese :
         code == "fr" ? Locale::French : code == "de" ? Locale::German : code == "it" ? Locale::Italian : Locale::English;
+    // never chosen: a phone set to Portuguese starts in the bundled PT-BR text
+    if (code.empty()) {
+        int count = 0;
+        if (SDL_Locale** locales = SDL_GetPreferredLocales(&count)) {
+            if (count > 0 && locales[0] && locales[0]->language && std::strcmp(locales[0]->language, "pt") == 0)
+                requested = Locale::Portuguese;
+            SDL_free(locales);
+        }
+    }
     enabled = false;
+}
+void Request(const char* code) {
+    const std::string c = code ? code : "";
+    requested = c == "es" ? Locale::Spanish : c == "pt-BR" ? Locale::Portuguese : c == "fr" ? Locale::French :
+        c == "de" ? Locale::German : c == "it" ? Locale::Italian : Locale::English;
+}
+void InstallBundled(const std::filesystem::path& directory) {
+    for (const char* code : {"pt-BR"}) {
+        const std::string asset = std::string("language/") + code + "/language_text.bin";
+        size_t size = 0;
+        void* data = SDL_LoadFile(asset.c_str(), &size);  // android: a relative path reads the APK's assets
+        if (!data) continue;
+        const auto target = directory / "language" / code / "language_text.bin";
+        std::error_code error;
+        bool same = std::filesystem::file_size(target, error) == size && !error;
+        if (same) {
+            std::ifstream in(target, std::ios::binary);
+            std::vector<char> old(size);
+            same = in.read(old.data(), std::streamsize(size)) && std::memcmp(old.data(), data, size) == 0;
+        }
+        if (!same) {
+            std::filesystem::create_directories(target.parent_path(), error);
+            std::ofstream out(target, std::ios::binary | std::ios::trunc);
+            out.write(static_cast<const char*>(data), std::streamsize(size));
+        }
+        SDL_free(data);
+    }
 }
 void Save(void* table) {
     if (auto* t = static_cast<toml::table*>(table)) t->insert_or_assign("language", toml::table{{"text", Code()}});

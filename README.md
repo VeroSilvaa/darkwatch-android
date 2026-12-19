@@ -13,6 +13,44 @@ included.
 > [Black-Android](https://github.com/RanggaCasper/Black-Android) by
 > RanggaCasper. Full credits: [CREDITS.md](CREDITS.md).
 
+## This fork (VeroSilvaa) — v3.11
+
+Changes on top of CowKillers/darkwatch-android v29, tested on a Xiaomi
+2303ERA42L (Android 15):
+
+- **Displaced dust, smoke and glowing eyes: fixed.** Particle shaders drew at
+  half their position, toward the top-left corner: the viewport constants
+  (c-38/c-37) were scaled by the 0.5 multisample factor although the host never
+  allocates the supersampled surface (`android/src/d3d/d3d8.cpp`).
+- **COOPERATIVE LAN** in Multiplayer → Select Mode (below COOPERATIVE): host or
+  join over Wi-Fi, two devices, in windows drawn in the game's own style.
+- **Brazilian Portuguese**: the release APK carries the PT-BR fan text and
+  installs it on first start; a phone set to Portuguese starts in PT-BR, and
+  Options → Graphics → Language switches it (restart). The port's new menus are
+  translated too.
+- Options windows use the game's own fonts and frames when it runs from an ISO;
+  controller navigation no longer skips rows; Xbox button prompts only; "Quit
+  to Desktop" is now EXIT; the launcher shows Import Game only when no game is
+  found.
+- Debug aids: performance telemetry in the log (fps, frame times, CPU per
+  thread, RAM) and an automatic screenshot every 15 s under
+  `/storage/emulated/0/Darkwatch/screenshots`.
+
+### Apoie o projeto
+
+Se este port foi útil para você, considere apoiar com uma doação via **Pix**
+(qualquer valor). O botão **Donate** do launcher mostra o mesmo QR.
+
+<img src="docs/pix-qrcode.png" alt="QR Code Pix para doação" width="220">
+
+**Pix copia e cola:**
+
+```
+00020126580014BR.GOV.BCB.PIX01362c7f2bbb-2b6b-4b41-8b5c-b47a222531d65204000053039865802BR5915VERIDIANO SILVA6008REDENCAO62070503***6304DD08
+```
+
+Chave aleatória: `2c7f2bbb-2b6b-4b41-8b5c-b47a222531d6` (Veridiano Silva)
+
 ## Bring your own disc
 
 This repository contains **no game data** — no XBE, no ISO, no game archives,
@@ -31,9 +69,7 @@ First public release: [Darkwatch-nativelauncher 0.1](https://github.com/CowKille
 
 - **Donate button (v29)** — a small pill in the launcher, in the launcher's
   colours, that opens a "Donate via Pix" dialog with the QR code, the Pix
-  key and the copy-and-paste code, with copy buttons. (The public repo ships
-  Pix placeholders — replace them with your own key/payload and QR to make
-  Donate work in your own build.)
+  key and the copy-and-paste code, with copy buttons.
 - **Video: fixed** (v16) — the film/movie quads render correctly.
 - **Audio: fixed** (v18) — correct pitch, no double sample-rate conversion.
 - **White stain when aiming: fix in progress** (v27/v28) — a large 3D draw

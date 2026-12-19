@@ -72,6 +72,7 @@ const app::GameInfo app::kGame = {
 namespace {
 void InitDirectMouse() {
     gpu::g_shader_hooks = &darkwatch::RenderShaders();
+    darkwatch::language::InstallBundled(app::ExeDir());
     darkwatch::language::Initialize(app::ExeDir());
     kernel::SetGameFileOverlay(darkwatch::language::MediaDirectory(app::ExeDir()).string());
     DarkwatchGraphicsInit();

@@ -49,15 +49,13 @@ public class LauncherActivity extends Activity {
     private boolean importing;  // the file picker or the copy is up: nothing else is asked meanwhile
     private boolean checking;   // a check asked from the options is under way
 
-    // Donate via Pix (v29): the receiver's Pix key and the bank's exact BR Code
-    // payload (CRC16, do not regenerate from the key — the txid, CEP and city
-    // are part of the payload). This PUBLIC repo ships placeholders
-    // ("SEU NOME AQUI" / "SUA-CHAVE-PIX-AQUI" / "SEU-PAYLOAD-PIX-AQUI") —
-    // replace them with your own Pix key and payload, and add your own QR
-    // (assets/donate_pix_qr.png, not included here), to make Donate work.
-    private static final String DONATE_NAME = "SEU NOME AQUI";
-    private static final String PIX_KEY = "SUA-CHAVE-PIX-AQUI";
-    private static final String PIX_PAYLOAD = "SEU-PAYLOAD-PIX-AQUI";
+    // Donate via Pix: the receiver's Pix key and the bank's exact BR Code payload (CRC16, do not
+    // regenerate from the key: the txid and city are part of the payload). The QR is
+    // assets/donate_pix_qr.png, made from this same payload.
+    private static final String DONATE_NAME = "VERIDIANO SILVA";
+    private static final String PIX_KEY = "2c7f2bbb-2b6b-4b41-8b5c-b47a222531d6";
+    private static final String PIX_PAYLOAD =
+        "00020126580014BR.GOV.BCB.PIX01362c7f2bbb-2b6b-4b41-8b5c-b47a222531d65204000053039865802BR5915VERIDIANO SILVA6008REDENCAO62070503***6304DD08";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
