@@ -549,6 +549,7 @@ struct Target {
     uint64_t frame = ~0ull;       // v21: last present the GPU drew into it (~0 = never drawn / freshly cleared)
     std::vector<uint8_t> read;    // what Sync left in guest memory
     Image fb;                     // copy read by draws that sample the target they render to
+    bool glow_source = false;     // a glow's gaussian shrink reads it: what Blood Vision highlights is drawn here
 };
 
 struct Tex {
@@ -598,6 +599,7 @@ struct DrawTextures {
     float k[4] = {1, 1, 1, 1};
     float wide[4] = {};
     bool blur[4] = {};
+    bool up[4] = {};  // a small target read into one as large or larger: the glow's way back up
     uint32_t gw[4] = {};  // a render target's guest width, 0 for any other texture
     bool movie0 = false;  // v7: stage 0 bound the 1024x512 movie texture as guest
     uint32_t movie0_addr = 0;  // v8: its guest address (draw/present sample gates)
@@ -852,6 +854,9 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
 
 constexpr uint32_t kTexfLinear = 2;
 constexpr uint32_t kTexfAnisotropic = 3;
+constexpr uint32_t kTexfGaussianCubic = 5;
+constexpr float kGaussianShift = 0.25f;  // console texels, measured: the shrunk glow then lies on the object
+constexpr float kUpShift = 1.0f;         // console texels, measured and picked by eye likewise for the passes back up
 
 uint32_t SimpleState(const State& s, uint32_t method) { return s.simple[method >> 2]; }
 
@@ -909,6 +914,18 @@ void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
 constexpr float kAlphaTestAlways = 7.0f;
 
 // FOG off leaves the constants as fog disabled: the shaders' fog factor is then 1, the colour as drawn
+// Blood Vision draws what it highlights with the fog off and its colour white: the console then gives the fog colour,
+// as if fogged through, so characters whose vertex colour is black come out white (only into the glow's source target)
+void HighlightFog(const Target* rt, const State& s, DrawConstants& c) {
+    if (!rt || !rt->glow_source || s.rs[kRsFogEnable]) return;
+    float col[4] = {};
+    Color(s.rs[kRsFogColor], col);
+    if (col[0] < 0.99f || col[1] < 0.99f || col[2] < 0.99f) return;
+    c.fog[0] = 1e9f;  // linear from far beyond to 0: every depth fully fogged
+    c.fog[1] = 0;
+    c.fog[3] = 3;
+}
+
 void FillFogConstants(const State& s, DrawConstants& c) {
     if (!s.rs[kRsFogEnable] || !game::Opt().fog) return;
     c.fog[0] = Bits(s.rs[kRsFogStart]);
@@ -1042,8 +1059,23 @@ void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages,
 void FillTextureConstants(const State& s, const DrawTextures& stages, DrawConstants& c) {
     for (int i = 0; i < 4; i++) {
         TextureDesc d;
-        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
         const auto& t = s.tss[size_t(i)];
+        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) {
+            FillTexelConstants(i, d, stages, c);
+            // the glow's shrink passes read 1.5 texels down-right for the console's gaussian kernel, which the centred
+            // host taps fall a little short of: uncorrected the glow drifts off the object at each level
+            if (stages.rt[i] && stages.wide[i] > 0 &&
+                (t[kTssMagFilter] == kTexfGaussianCubic || t[kTssMinFilter] == kTexfGaussianCubic)) {
+                if (stages.tgt[i] && !stages.blur[i]) stages.tgt[i]->glow_source = true;
+                c.texsize[i][2] -= kGaussianShift / float(d.width);
+                c.texsize[i][3] -= kGaussianShift / float(d.height);
+            }
+            // and its passes back up, each a small target spread over one as large or larger, drift down-right
+            if (stages.rt[i] && stages.up[i]) {
+                c.texsize[i][2] += kUpShift / float(d.width);
+                c.texsize[i][3] += kUpShift / float(d.height);
+            }
+        }
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
         c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
         c.bump[i][2] = Bits(t[kTssBumpEnvMat10]);
@@ -2899,6 +2931,7 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && (blur || t.gw > rt->gw || t.gh > rt->gh)) {
         stages.wide[stage] = k;
         stages.blur[stage] = blur;
+        stages.up[stage] = blur && rt->gw >= t.gw && rt->gh >= t.gh;
         info.flags |= kTexWide;
     }
     stages.fmt[stage] = t.img.fmt;
@@ -3763,6 +3796,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.gw[stage] = 0;
     stages.k[stage] = 1;
     stages.wide[stage] = 0;
+    stages.up[stage] = false;
     stages.fmt[stage] = kBgra;
     stages.levels[stage] = 1;
     TextureDesc d;
@@ -3992,6 +4026,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawConstants c{};
     FillSurfaceConstants(s, size, c);
     FillFogConstants(s, c);
+    HighlightFog(draw_rt_, s, c);
     LogFogConstants(s);  // v23: `fog:` — the fog the shaders actually get
     LogCameraDiag();  // v24: `cam:` — the camera values behind the displaced dust
     LogEmitterDiag(s);  // v25: `emit:` — the emitter values behind the displaced dust

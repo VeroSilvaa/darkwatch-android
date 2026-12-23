@@ -756,6 +756,9 @@ HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     if (rs < gpu::kRsDeferredFirst) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
         g_state.simple[method >> 2] = v;
+        // the XDK keeps D3D__RenderState[rs] too, and RenderWare skips a state equal to it: left stale, a blend
+        // the engine meant to change stays (Blood Vision's glow added onto itself every frame, half the screen white)
+        W32(kRenderState + rs * 4, v);
     } else if (rs < gpu::kRsMax) {
         SetComplex(rs, v);
     }
