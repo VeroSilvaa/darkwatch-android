@@ -1,3 +1,4 @@
+#include "common/debug_tools.h"
 #include "graphics_camera.h"
 #include <algorithm>
 #include <array>
@@ -848,6 +849,18 @@ bool DarkwatchThirdPersonAimTarget(const X86Context& ctx, uint8_t* base, uint32_
     Vector clipped{};
     if (!SweepThirdPersonPose(ctx, base, pose, clipped)) return false;
     return AimPoint(ctx, base, actor, weapon_component, clipped, pose.forward, target, target_actor);
+}
+
+// android debug: the eye and direction of the picture this player sees (first person)
+bool DarkwatchDebugCamera(const uint8_t* base, uint32_t actor, float* eye, float* forward) {
+    if constexpr (!kDebugTools) return false;
+    uint32_t owner = 0, frame = 0;
+    if (!Field(base, OwnedComponent(base, actor, 0x416444), 0x80, owner)) return false;
+    const PlayerCamera player = FindPlayer(owner, true);
+    if (!PlayerValid(base, player) || !Field(base, player.raster, 4, frame) || !Span(base, frame, 0x70)) return false;
+    std::memcpy(eye, base + frame + 0x40, 12);
+    std::memcpy(forward, base + frame + 0x30, 12);
+    return true;
 }
 
 void DarkwatchEndThirdPersonRender(X86Context& ctx, uint8_t* base, uint32_t personal) {

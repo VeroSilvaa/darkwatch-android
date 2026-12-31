@@ -72,6 +72,13 @@ public class DarkwatchActivity extends SDLActivity {
         // this activity only answers a check asked from the game's options menu
     }
 
+    // the LAN session cannot go on (native DarkwatchLanStopped, which ends this process right after): the launcher
+    // opens in a new process and says so
+    public void lanStopped(String where) {
+        startActivity(Intent.makeRestartActivityTask(new android.content.ComponentName(this, LauncherActivity.class))
+                .putExtra(LauncherActivity.LAN_STOPPED, where));
+    }
+
     // STARTUP UPDATE CHECK in the options menu, from the game's thread
     public boolean isStartupCheckEnabled() {
         return UpdateChecker.startupCheck(this);

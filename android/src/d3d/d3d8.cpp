@@ -11,6 +11,7 @@
 
 #include "app/app.h"
 #include "common/menu.h"
+#include "common/debug_tools.h"
 #include "common/options.h"
 #include "core/diag.h"
 #include "core/input.h"
@@ -756,6 +757,9 @@ HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     if (rs < gpu::kRsDeferredFirst) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
         g_state.simple[method >> 2] = v;
+        // the XDK keeps D3D__RenderState[rs] too, and RenderWare skips a state equal to it: left stale, a blend
+        // the engine meant to change stays (Blood Vision's glow added onto itself every frame, half the screen white)
+        W32(kRenderState + rs * 4, v);
     } else if (rs < gpu::kRsMax) {
         SetComplex(rs, v);
     }
@@ -1387,6 +1391,39 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 
 // drawing
 
+// android debug: /storage/emulated/0/Darkwatch/drawcall.txt present -> once a second, the draw call sites (return
+// address plus three ebp frames) and how many draws each made
+void DebugDrawCaller(X86Context& ctx) {
+    if constexpr (!kDebugTools) return;
+    static bool on = false; static auto checked = std::chrono::steady_clock::time_point{};
+    static std::map<std::array<uint32_t, 6>, unsigned> sites; static unsigned frames_draws = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - checked > std::chrono::seconds(1)) {
+        checked = now;
+        if (on) {
+            std::vector<std::pair<unsigned, std::array<uint32_t, 6>>> v;
+            for (auto& [k, c] : sites) v.push_back({c, k});
+            std::sort(v.rbegin(), v.rend());
+            LOGI("drawcall: %u draws, %zu sites", frames_draws, v.size());
+            for (size_t i = 0; i < v.size() && i < 120; ++i)
+                LOGI("drawcall: %6u %06X %06X %06X %06X %06X %06X", v[i].first, v[i].second[0], v[i].second[1], v[i].second[2], v[i].second[3], v[i].second[4], v[i].second[5]);
+        }
+        sites.clear(); frames_draws = 0;
+        FILE* f = std::fopen("/storage/emulated/0/Darkwatch/drawcall.txt", "r");
+        on = f != nullptr; if (f) std::fclose(f);
+    }
+    if (!on) return;
+    // heuristic stack walk: words on the stack inside the title's code (the recompiler pushes real return addresses)
+    std::array<uint32_t, 6> k{};
+    int n = 0;
+    for (uint32_t at = ctx.esp; n < 6 && at < ctx.esp + 0x600; at += 4) {
+        if (!mem::IsCommitted(at)) break;
+        const uint32_t v = R32(at);
+        if (v >= 0x11000 && v < 0x260000) k[n++] = v;
+    }
+    ++sites[k]; ++frames_draws;
+}
+
 void DrawSource(uint32_t api, uint32_t caller) {
     bool capture = diag::CaptureEnabled();
     g_state.draw_api = capture ? api : 0;
@@ -1397,6 +1434,7 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     SyncDeferred();
     if (g_vertex_program.error) return g_vertex_program.error;
+    DebugDrawCaller(ctx);
     DrawSource(SYM(D3DDevice_DrawVertices), !diag::CaptureEnabled() ? 0 : R32(ctx.esp));
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     return 0;
@@ -1406,6 +1444,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     SyncDeferred();
     if (g_vertex_program.error) return g_vertex_program.error;
+    DebugDrawCaller(ctx);
     DrawSource(SYM(D3DDevice_DrawIndexedVertices), !diag::CaptureEnabled() ? 0 : R32(ctx.esp));
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);

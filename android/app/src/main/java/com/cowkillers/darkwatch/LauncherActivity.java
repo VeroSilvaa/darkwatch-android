@@ -42,9 +42,11 @@ import java.io.InputStream;
 // setStartupCheckEnabled on it, and its JNI methods stay exactly as they are.
 // This screen only starts it, once the game is there.
 public class LauncherActivity extends Activity {
+    static final String LAN_STOPPED = "lan_stopped";  // where the LAN session stopped, from DarkwatchActivity
     private AlertDialog dialog;  // the one up, at most one at a time
     private boolean resumed;
     private UpdateChecker.Release update;  // a newer release not shown yet
+    private UpdateChecker.Release pendingInstall;  // waiting for the "install unknown apps" consent
     private final GameImporter importer = new GameImporter(this);
     private boolean importing;  // the file picker or the copy is up: nothing else is asked meanwhile
     private boolean checking;   // a check asked from the options is under way
@@ -68,6 +70,12 @@ public class LauncherActivity extends Activity {
         // the touch layout the game starts with, once: never overwrites a layout
         // the player already moved around in the in-game editor
         TouchLayout.ensureDefault(this);
+        String stopped = savedInstanceState == null ? getIntent().getStringExtra(LAN_STOPPED) : null;
+        if (stopped != null) dialog = new AlertDialog.Builder(this, R.style.DarkwatchDialog)
+                .setTitle(R.string.lan_stopped_title)
+                .setMessage(getString(R.string.lan_stopped_msg, stopped))
+                .setPositiveButton(R.string.launcher_ok, null)
+                .show();
         // every launch unless turned off: a newer release is shown once nothing else is asked
         if (UpdateChecker.startupCheck(this)) {
             UpdateChecker.check(this, false, (r, failed) -> {
@@ -83,6 +91,11 @@ public class LauncherActivity extends Activity {
         super.onResume();
         resumed = true;
         refreshStatus();
+        // back from the "install unknown apps" setting with it allowed: go on with the download
+        if (pendingInstall != null && UpdateInstaller.allowed(this) && (dialog == null || !dialog.isShowing())) {
+            installUpdate(pendingInstall);
+            return;
+        }
         tellOfUpdate();
     }
 
@@ -234,18 +247,62 @@ public class LauncherActivity extends Activity {
         UpdateChecker.Release r = update;
         update = null;
         String installed = UpdateChecker.installedVersion(this);
-        StringBuilder msg = new StringBuilder(r.name + " is available");
-        if (!installed.isEmpty()) msg.append(" (you have ").append(installed).append(")");
+        StringBuilder msg = new StringBuilder(getString(R.string.update_available_msg, r.name));
+        if (!installed.isEmpty()) msg.append(getString(R.string.update_you_have, installed));
         msg.append('.');
-        if (!r.changes.isEmpty()) msg.append("\n\nWhat's new:\n").append(r.changes);
-        msg.append("\n\nInstall it over this one: your settings and saves stay.");
+        if (!r.changes.isEmpty()) msg.append("\n\n" + getString(R.string.update_whats_new) + "\n").append(r.changes);
+        msg.append("\n\n" + getString(R.string.update_keeps));
         dialog = new AlertDialog.Builder(this, R.style.DarkwatchDialog)
-                .setTitle("Update available")
+                .setTitle(R.string.update_title)
                 .setMessage(msg)
-                .setPositiveButton("Download", (d, w) -> open(r.apk != null ? r.apk : r.page))
-                .setNeutralButton("Skip this version", (d, w) -> UpdateChecker.skip(this, r.tag))
-                .setNegativeButton("Later", null)
+                .setPositiveButton(r.apk != null ? getString(R.string.update_install) : getString(R.string.update_download),
+                        (d, w) -> { if (r.apk != null) installUpdate(r); else open(r.page); })
+                .setNeutralButton(R.string.update_skip, (d, w) -> UpdateChecker.skip(this, r.tag))
+                .setNegativeButton(R.string.update_later, null)
                 .show();
+    }
+
+    // ATUALIZAR: download inside the launcher and the system's install screen, no browser
+    private void installUpdate(UpdateChecker.Release r) {
+        if (!UpdateInstaller.allowed(this)) {
+            dialog = new AlertDialog.Builder(this, R.style.DarkwatchDialog)
+                    .setMessage(R.string.update_permission)
+                    .setPositiveButton(R.string.update_permission_open, (d, w) -> UpdateInstaller.askPermission(this))
+                    .setNegativeButton(R.string.update_browser, (d, w) -> open(r.apk))
+                    .show();
+            pendingInstall = r;
+            return;
+        }
+        pendingInstall = null;
+        AlertDialog progress = new AlertDialog.Builder(this, R.style.DarkwatchDialog)
+                .setTitle(r.name)
+                .setMessage(R.string.update_downloading)
+                .setCancelable(false)
+                .show();
+        dialog = progress;
+        UpdateInstaller.start(this, r.apk, new UpdateInstaller.Listener() {
+            @Override public void onProgress(int percent) {
+                if (percent >= 0) progress.setMessage(getString(R.string.update_downloading_pct, percent));
+            }
+            @Override public void onFailed(String why) {
+                progress.dismiss();
+                dialog = new AlertDialog.Builder(LauncherActivity.this, R.style.DarkwatchDialog)
+                        .setMessage(getString(R.string.update_failed, why))
+                        .setPositiveButton(R.string.update_browser, (d, w) -> open(r.apk))
+                        .setNegativeButton(android.R.string.ok, null)
+                        .show();
+            }
+            @Override public void onHandedOver() {
+                progress.dismiss();
+            }
+        });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String msg = UpdateInstaller.onStatus(this, intent);
+        if (msg != null) Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
     }
 
     private void open(String url) {
@@ -260,7 +317,7 @@ public class LauncherActivity extends Activity {
     private void checkForUpdates() {
         if (checking) return;
         checking = true;
-        Toast.makeText(this, "Checking for updates…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, getString(R.string.update_checking), Toast.LENGTH_SHORT).show();
         UpdateChecker.check(this, true, (r, failed) -> {
             checking = false;
             if (r != null) {
@@ -269,10 +326,10 @@ public class LauncherActivity extends Activity {
                 return;
             }
             if (isFinishing() || (dialog != null && dialog.isShowing())) return;
-            String msg = failed ? "Couldn't reach GitHub. Check your internet connection and try again."
-                                : "You have the latest version (" + UpdateChecker.installedVersion(this) + ").";
+            String msg = failed ? getString(R.string.update_offline)
+                                : getString(R.string.update_latest, UpdateChecker.installedVersion(this));
             dialog = new AlertDialog.Builder(this, R.style.DarkwatchDialog)
-                    .setTitle(failed ? "Update check failed" : "No update")
+                    .setTitle(failed ? R.string.update_check_failed : R.string.update_none)
                     .setMessage(msg)
                     .setPositiveButton("OK", null)
                     .show();

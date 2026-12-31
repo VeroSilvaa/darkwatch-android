@@ -393,6 +393,11 @@ bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d,
         uint32_t data = mem::VirtualFromPhysical(R32(st.vb + kResData));
         uint32_t stride = StrideOf(s, inputs.layout, in);
         const uint8_t* src = static_cast<const uint8_t*>(HostPtr(data + in.offset));
+        if (inputs.regs[k] == 4) {  // android debug: v4 as the title gave it
+            g_dbg_v4.type = in.type; g_dbg_v4.stream = uint32_t(in.stream); g_dbg_v4.offset = in.offset; g_dbg_v4.stride = stride;
+            uint32_t id0 = ranged ? d.first_vertex : seq[0];
+            std::memcpy(g_dbg_v4.raw, src + size_t(id0) * stride, 16);
+        }
         for (uint32_t v = 0; v < n; v++) {
             uint32_t id = ranged ? d.first_vertex + v : seq[v];
             Convert(in.type, src + size_t(id) * stride, &out.vertices[(size_t(v) * nregs + k) * 4]);

@@ -1,7 +1,11 @@
 #include "cpu/x86_context.h"
 #include "kernel/kernel.h"
+#include "common/debug_tools.h"
+#include "core/log.h"
 #include "kernel/memory.h"
 #include "character_runtime.h"
+#include "core/log.h"
+#include "common/lan_mode.h"
 
 #ifndef XBE_RELEASE
 #include <algorithm>
@@ -20,7 +24,10 @@ X86_EXTERN_FUNC(__imp__sub_00246296);
 extern bool DarkwatchOnlineCampaignTriggerContext(const X86Context&, const uint8_t*);
 extern void DarkwatchOnlineNoteTrigger(uint32_t trigger);
 extern void DarkwatchOnlineStoryTick(const X86Context&, uint8_t*);
+extern void DarkwatchOnlinePropTick(const X86Context&, uint8_t*, std::chrono::steady_clock::time_point);
+extern void DarkwatchOnlineQuitTick(const X86Context&, uint8_t*);
 extern void DarkwatchOnlineStoryReset();
+extern void DarkwatchDebugLateSettings(const X86Context&, uint8_t*);
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -123,8 +130,7 @@ void TagRemoteTeammate(uint8_t* base) {
     DarkwatchOnlineEventRecord("campaign-load-barrier-failed", reason, load.generation, load.received | (load.acknowledged << 1));
     std::fputs("Online campaign load agreement failed; see the diagnostic trace.\n", stderr);
     std::fflush(stderr);
-    // shortcut: private diagnostic abort; the public lobby must display a recoverable join error.
-    std::_Exit(3);
+    DarkwatchLanStopped("load", reason);
 }
 bool SendPacket(const X86Context& ctx, uint8_t* base, uint32_t control,
                 const uint32_t* packet, uint32_t size) {
@@ -208,8 +214,10 @@ CAMPAIGN_TRIGGER(00246296, 0x442904)
 #undef CAMPAIGN_TRIGGER
 void DarkwatchOnlineCampaignLoadTick(const X86Context& ctx, uint8_t* base) {
     if (!load.loaded) return;
+    DarkwatchOnlineQuitTick(ctx, base);
     // Other callbacks and transient loader states must not discard the owning thread's agreement.
     if (!Context(ctx, base)) return;
+    DarkwatchOnlinePropTick(ctx, base, load.started);
     if (load.received && load.acknowledged) {
         if (!load.agreed) DarkwatchOnlineEventRecord("campaign-load-agreed", load.generation,
             uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - load.started).count()), PlayerObject(base, false));
@@ -222,6 +230,19 @@ void DarkwatchOnlineCampaignLoadTick(const X86Context& ctx, uint8_t* base) {
     if (Clock::now() - load.sent >= std::chrono::milliseconds(100)) {
         Send(ctx, base, 1); load.sent = Clock::now();
     }
+}
+// debug: who changes the level's name in the game's own record (+0): both phones must agree on it (LAN, 2026-12-31)
+X86_EXTERN_FUNC(__imp__sub_000129DF);
+X86_FUNC(sub_000129DF) {
+    const auto at = ctx.ecx, back = Word(base, ctx.esp);
+    const auto game = kDebugTools ? Word(base, 0x4AC9A0) : 0;
+    const bool ours = kDebugTools && game && at == game;
+    uint32_t frames[3]{}; if (ours) { uint32_t b = ctx.ebp; for (auto& f : frames) { f = Word(base, uint64_t(b) + 4); b = Word(base, b); } }
+    __imp__sub_000129DF(ctx, base);
+    if (!ours) return;
+    char name[33] = ""; const auto text = Word(base, at);
+    if (text && Span(base, uint64_t(text) + 2, 32)) std::memcpy(name, base + text + 2, 32);
+    LOGI("level name: %s from %06X < %06X %06X %06X", name, back, frames[0], frames[1], frames[2]);
 }
 bool DarkwatchOnlineCampaignControl(const X86Context& ctx, uint8_t* base) {
     // Native RPC decoding writes only the low short of this stack argument.
@@ -236,6 +257,10 @@ bool DarkwatchOnlineCampaignControl(const X86Context& ctx, uint8_t* base) {
         packet[0] != kMagic || packet[1] != kVersion || packet[2] != load.generation ||
         packet[3] != load.level || packet[4] != load.checkpoint || (kind != 1 && kind != 2)) {
         DarkwatchOnlineEventRecord("campaign-load-control-rejected", ctx.ecx, size, kind);
+        static unsigned told = 0;
+        if (size == sizeof(packet) && packet[0] == kMagic && told++ < 8)
+            LOGI("lan: the phones do not agree on the level: load %u level %08X place %08X here, %u %08X %08X there",
+                 load.generation, load.level, load.checkpoint, packet[2], packet[3], packet[4]);
         return true;
     }
     if (kind == 1) {
@@ -259,6 +284,7 @@ X86_FUNC(sub_000C3E34) {
         load = {}; load.generation = generation; load.session = session; load.game = game;
         load.local = local; load.remote = remote;
     }
+    if constexpr (kDebugTools) if (active) DarkwatchDebugLateSettings(ctx, base);
     if (active && !DarkwatchCharacterPrepareOnline(ctx, base)) Failed(5);
     __imp__sub_000C3E34(ctx, base);
     if (!active) return;

@@ -29,7 +29,8 @@ android {
         versionCode project.hasProperty("versionCode") ? project.versionCode.toInteger() : 1
         versionName project.hasProperty("versionName") ? project.versionName : "1.0"
         ndk {
-            abiFilters "arm64-v8a"
+            // -Pabi=x86_64: a build for the Android emulator on a PC
+            abiFilters project.hasProperty("abi") ? project.abi : "arm64-v8a"
         }
         externalNativeBuild {
             cmake {

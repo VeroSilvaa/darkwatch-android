@@ -26,6 +26,7 @@
 
 #include "app/app.h"
 #include "common/aspect.h"
+#include "common/debug_tools.h"
 #include "common/options.h"
 #include "core/log.h"
 #include "d3d/gpu_frame.h"
@@ -539,6 +540,15 @@ struct Buffer {
 };
 
 // a console surface the renderer draws into
+static int g_frame_dump = 0;  // android debug: 1 armed, 2 logging this present
+static float g_goff[6] = {0, 0, 0, 0, 0, 0};
+static int g_hl_fog = 0;
+static float g_drawfind[4] = {0, 0, 0, 0};  // android debug: drawfind.txt x y z on; draws whose constants hold that point
+static unsigned g_drawfind_hits = 0, g_drawfind_draws = 0, g_drawfind_regs[192]{}, g_drawfind_presents = 0, g_drawfind_last = 0;  // android debug: hlfog.txt, 1 turns the Blood Vision highlight fog off
+  // android debug: goff.txt, console texels added to gaussian target reads
+static int g_frame_left = 0;   // presents still to log
+static bool g_frame_offscreen = false;  // only draws/clears off the front buffer
+
 struct Target {
     Image img;
     bool depth = false;
@@ -549,6 +559,7 @@ struct Target {
     uint64_t frame = ~0ull;       // v21: last present the GPU drew into it (~0 = never drawn / freshly cleared)
     std::vector<uint8_t> read;    // what Sync left in guest memory
     Image fb;                     // copy read by draws that sample the target they render to
+    bool glow_source = false;     // a glow's gaussian shrink reads it: what Blood Vision highlights is drawn here
 };
 
 struct Tex {
@@ -598,6 +609,7 @@ struct DrawTextures {
     float k[4] = {1, 1, 1, 1};
     float wide[4] = {};
     bool blur[4] = {};
+    bool up[4] = {};  // a small target read into one as large or larger: the glow's way back up
     uint32_t gw[4] = {};  // a render target's guest width, 0 for any other texture
     bool movie0 = false;  // v7: stage 0 bound the 1024x512 movie texture as guest
     uint32_t movie0_addr = 0;  // v8: its guest address (draw/present sample gates)
@@ -852,6 +864,9 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
 
 constexpr uint32_t kTexfLinear = 2;
 constexpr uint32_t kTexfAnisotropic = 3;
+constexpr uint32_t kTexfGaussianCubic = 5;
+constexpr float kUpShift = 1.0f;         // console texels, measured and picked by eye likewise for the passes back up
+constexpr float kGaussianShift = 0.25f;  // console texels, measured: the shrunk glow then lies on the object
 
 uint32_t SimpleState(const State& s, uint32_t method) { return s.simple[method >> 2]; }
 
@@ -909,6 +924,18 @@ void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k) {
 constexpr float kAlphaTestAlways = 7.0f;
 
 // FOG off leaves the constants as fog disabled: the shaders' fog factor is then 1, the colour as drawn
+// Blood Vision draws what it highlights with the fog off and its colour white: the console then gives the fog colour,
+// as if fogged through, so characters whose vertex colour is black come out white (only into the glow's source target)
+void HighlightFog(const Target* rt, const State& s, DrawConstants& c) {
+    if (!rt || !rt->glow_source || s.rs[kRsFogEnable] || g_hl_fog == 1) return;
+    float col[4] = {};
+    Color(s.rs[kRsFogColor], col);
+    if (col[0] < 0.99f || col[1] < 0.99f || col[2] < 0.99f) return;
+    c.fog[0] = 1e9f;  // linear from far beyond to 0: every depth fully fogged
+    c.fog[1] = 0;
+    c.fog[3] = 3;
+}
+
 void FillFogConstants(const State& s, DrawConstants& c) {
     if (!s.rs[kRsFogEnable] || !game::Opt().fog) return;
     c.fog[0] = Bits(s.rs[kRsFogStart]);
@@ -1029,8 +1056,12 @@ void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages,
     c.texsize[i][2] = -0.5f / (float(d.width) * k);
     c.texsize[i][3] = -0.5f / (float(d.height) * k);
     if (stages.wide[i] > 0) {
+        c.texsize[i][2] += g_goff[0] / float(d.width);
+        c.texsize[i][3] += g_goff[1] / float(d.height);
+    }
+    if (stages.wide[i] > 0) {
         bool blur = stages.blur[i];
-        float fw = blur ? kBlurTapTexels : kGlowBoxTexels;
+        float fw = blur ? (g_goff[3] > 0 ? g_goff[3] : kBlurTapTexels) : (g_goff[2] > 0 ? g_goff[2] : kGlowBoxTexels);
         float per_texel = blur ? 1.0f : 0.5f;
         float n = std::ceil(fw * stages.wide[i] * per_texel);
         c.spread[i][0] = fw / (n * float(d.width) * k);
@@ -1042,8 +1073,23 @@ void FillTexelConstants(int i, const TextureDesc& d, const DrawTextures& stages,
 void FillTextureConstants(const State& s, const DrawTextures& stages, DrawConstants& c) {
     for (int i = 0; i < 4; i++) {
         TextureDesc d;
-        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) FillTexelConstants(i, d, stages, c);
         const auto& t = s.tss[size_t(i)];
+        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) {
+            FillTexelConstants(i, d, stages, c);
+            // the glow's shrink passes read 1.5 texels down-right for the console's gaussian kernel, which the centred
+            // host taps fall a little short of: uncorrected the glow drifts off the object at each level
+            // and its passes back up, each a small target spread over one as large or larger, drift down-right
+            if (stages.rt[i] && stages.up[i]) {
+                c.texsize[i][2] += (kUpShift + g_goff[4]) / float(d.width);
+                c.texsize[i][3] += (kUpShift + g_goff[5]) / float(d.height);
+            }
+            if (stages.rt[i] && stages.wide[i] > 0 &&
+                (t[kTssMagFilter] == kTexfGaussianCubic || t[kTssMinFilter] == kTexfGaussianCubic)) {
+                if (stages.tgt[i] && !stages.blur[i]) stages.tgt[i]->glow_source = true;
+                c.texsize[i][2] -= kGaussianShift / float(d.width);
+                c.texsize[i][3] -= kGaussianShift / float(d.height);
+            }
+        }
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
         c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
         c.bump[i][2] = Bits(t[kTssBumpEnvMat10]);
@@ -2799,6 +2845,7 @@ bool VulkanBackend::DepthCopy(const State& s) {
     SetScissor(0, 0, int32_t(dst.w), int32_t(dst.h));
     vkCmdDraw(Cb(), 3, 1, 0, 0);
     dst.drawn = true;
+    if (kDebugTools && g_frame_dump == 2) LOGI("frame: depthcopy %08X -> %08X %ux%u", src.data, dst.data, dst.w, dst.h);
     return true;
 }
 
@@ -2899,6 +2946,7 @@ VkImageView VulkanBackend::BindTargetTexture(const State& s, int stage, const Te
     if (!t.depth && box && k > kUpscaledMin && rt && rt != &t && (blur || t.gw > rt->gw || t.gh > rt->gh)) {
         stages.wide[stage] = k;
         stages.blur[stage] = blur;
+        stages.up[stage] = blur && rt->gw >= t.gw && rt->gh >= t.gh;
         info.flags |= kTexWide;
     }
     stages.fmt[stage] = t.img.fmt;
@@ -3763,6 +3811,7 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     stages.gw[stage] = 0;
     stages.k[stage] = 1;
     stages.wide[stage] = 0;
+    stages.up[stage] = false;
     stages.fmt[stage] = kBgra;
     stages.levels[stage] = 1;
     TextureDesc d;
@@ -3920,6 +3969,20 @@ static bool FxVsBbox(const State& s, const Assembled& a, int& x0, int& y0, int& 
 }
 
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+    if (kDebugTools && g_drawfind[3] != 0) {
+        ++g_drawfind_draws;
+        if (presents_ != g_drawfind_last) { g_drawfind_last = presents_; ++g_drawfind_presents; }
+        bool hit = false;
+        for (unsigned r = 0; r < 192; ++r) {
+            const auto& v = s.vsc[r];
+            bool m = std::fabs(v[0] - g_drawfind[0]) < 0.4f && std::fabs(v[1] - g_drawfind[1]) < 2.5f && std::fabs(v[2] - g_drawfind[2]) < 0.4f;
+            if (!m && r + 2 < 192)
+                m = std::fabs(s.vsc[r][3] - g_drawfind[0]) < 0.4f && std::fabs(s.vsc[r + 1][3] - g_drawfind[1]) < 2.5f &&
+                    std::fabs(s.vsc[r + 2][3] - g_drawfind[2]) < 0.4f;
+            if (m) { ++g_drawfind_regs[r]; hit = true; }
+        }
+        if (hit) ++g_drawfind_hits;
+    }
     DiagWindowTick();  // v23: re-arm the time-windowed diagnostic budgets
     // v7 diagnostic: this draw's index within the current present (resets when
     // presents_ advances). Present() reports the total when the movie was drawn.
@@ -3992,6 +4055,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     DrawConstants c{};
     FillSurfaceConstants(s, size, c);
     FillFogConstants(s, c);
+    HighlightFog(draw_rt_, s, c);
     LogFogConstants(s);  // v23: `fog:` — the fog the shaders actually get
     LogCameraDiag();  // v24: `cam:` — the camera values behind the displaced dust
     LogEmitterDiag(s);  // v25: `emit:` — the emitter values behind the displaced dust
@@ -4389,6 +4453,140 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
 
+    // android debug: /storage/emulated/0/Darkwatch/skip.txt lists vertex shader hashes whose draws are skipped
+    if constexpr (kDebugTools) {
+        static std::vector<uint64_t> skip;
+        static std::chrono::steady_clock::time_point skip_check{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - skip_check > std::chrono::seconds(1)) {
+            skip_check = now; skip.clear();
+            if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/skip.txt", "r")) {
+                unsigned long long h;
+                while (std::fscanf(f, "%llx", &h) == 1) skip.push_back(h);
+                std::fclose(f);
+            }
+        }
+        for (uint64_t h : skip) if (h == sh.vh || h == sh.ph) return;
+    }
+    // android debug: /storage/emulated/0/Darkwatch/frame.txt logs every draw of the next present (`frame:`)
+    // android debug: shader.txt lists vertex or pixel shader hashes, both sources of a matching draw logged once (`shader:`)
+    if constexpr (kDebugTools) {
+        static std::vector<uint64_t> want;
+        static std::set<uint64_t> done;
+        static std::chrono::steady_clock::time_point want_check{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - want_check > std::chrono::seconds(1)) {
+            want_check = now;
+            if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/shader.txt", "r")) {
+                unsigned long long h;
+                want.clear(); done.clear();
+                while (std::fscanf(f, "%llx", &h) == 1) want.push_back(h);
+                std::fclose(f);
+                std::remove("/storage/emulated/0/Darkwatch/shader.txt");
+            }
+        }
+        for (uint64_t h : want)
+            if ((h == sh.vh || h == sh.ph) && done.insert(sh.vh ^ sh.ph).second) {
+                auto dump = [](const char* tag, const std::string& src) {
+                    size_t pos = 0;
+                    while (pos < src.size()) {
+                        size_t nl = src.find('\n', pos);
+                        LOGI("shader: %s %s", tag, src.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos).c_str());
+                        if (nl == std::string::npos) break;
+                        pos = nl + 1;
+                    }
+                };
+                LOGI("shader: begin vh=%016llX ph=%016llX", (unsigned long long)sh.vh, (unsigned long long)sh.ph);
+                dump("vs", VertexHlsl(s, a, sh));
+                dump("ps", PixelHlsl(pk));
+                LOGI("shader: end");
+            }
+    }
+    if (kDebugTools && g_frame_dump == 2 && !(g_frame_offscreen && draw_rt_ && draw_rt_->gw == guest_w_ && (s.rt.data & 0x0FFFFFFF) == 0x03D98000)) {
+        char uv[256];
+        MovieUvText(a, sh.fk.tex[0] & 3, uv, sizeof(uv));
+        LOGI("frame: d=%u rt=%08X %ux%u g%ux%u ds=%08X tex0=%08X %ux%u rt0=%d tex1=%08X %ux%u rt1=%d tex2=%08X tex3=%08X vh=%016llX ph=%016llX prog=%d pre=%d topo=%u verts=%u idx=%u blend=%u/%u/%u/%u wm=%x z=%u/%u/%u st=%u f%u m%x w%x %u/%u/%u ref=%u at=%u/%u vp=%d,%d,%d,%d sc=%d %s",
+             my_draw, s.rt.data, draw_rt_ ? draw_rt_->w : 0, draw_rt_ ? draw_rt_->h : 0, draw_rt_ ? draw_rt_->gw : 0,
+             draw_rt_ ? draw_rt_->gh : 0, draw_ds_ ? draw_ds_->data : 0,
+             stages.tex_addr[0], stages.tex_w[0], stages.tex_h[0], int(stages.rt[0]),
+             stages.tex_addr[1], stages.tex_w[1], stages.tex_h[1], int(stages.rt[1]), stages.tex_addr[2], stages.tex_addr[3],
+             (unsigned long long)sh.vh, (unsigned long long)sh.ph, int(sh.prog), int(a.pretransformed), a.topology,
+             a.draw_count, a.index_count, k.blend, k.src, k.dst, k.op, k.wmask, k.zen, k.zfunc, k.zwrite,
+             k.sten, k.sfunc, k.smask, k.swmask, k.sfail, k.szfail, k.spass, SimpleState(s, kMStencilRef) & 0xFF,
+             SimpleState(s, kMAlphaTestEnable), SimpleState(s, kMAlphaRef) & 0xFF,
+             int(s.viewport.x), int(s.viewport.y), int(s.viewport.w), int(s.viewport.h), int(s.scissor_count), uv);
+        {
+            float fc[4] = {};
+            Color(s.rs[kRsFogColor], fc);
+            if (a.pretransformed && !a.vertices.empty() && (a.regs & 1)) {
+                const uint32_t nregs = a.buffers[0].stride / 16;
+                const uint32_t pk0 = a.elements[0].offset / 16, ck = a.elements[3].offset / 16;
+                for (uint32_t v = 0; v < std::min(a.vertex_count, 6u); v++) {
+                    const float* p = &a.vertices[(size_t(v) * nregs + pk0) * 4];
+                    const float* c = (a.regs & 8) ? &a.vertices[(size_t(v) * nregs + ck) * 4] : nullptr;
+                    LOGI("frame: vert d=%u v%u pos=(%g,%g,%g,%g) col=(%.3f,%.3f,%.3f,%.3f) zscale=%g cull=%u", my_draw, v, double(p[0]), double(p[1]),
+                         double(p[2]), double(p[3]), double(c ? c[0] : -1), double(c ? c[1] : -1), double(c ? c[2] : -1), double(c ? c[3] : -1),
+                         double(s.zscale), uint32_t(k.cull));
+                }
+            } else if (a.pretransformed) {
+                const VertexElement& e = a.elements[0];
+                const VertexBuffer& vb = a.buffers[e.buffer];
+                for (uint32_t v = 0; vb.src && v < std::min(a.vertex_count, 6u); v++) {
+                    float p[4] = {};
+                    std::memcpy(p, vb.src + size_t(v) * vb.stride + e.offset, 16);
+                    LOGI("frame: vert d=%u raw v%u pos=(%g,%g,%g,%g) fmt=%u zscale=%g", my_draw, v, double(p[0]), double(p[1]), double(p[2]), double(p[3]),
+                         uint32_t(e.format), double(s.zscale));
+                }
+            }
+            LOGI("frame: fog d=%u en=%u mode=%u start=%.3g end=%.3g color=(%.2f,%.2f,%.2f) opt=%d tfactor=%08X", my_draw, s.rs[kRsFogEnable],
+                 s.rs[kRsFogTableMode], double(Bits(s.rs[kRsFogStart])), double(Bits(s.rs[kRsFogEnd])), double(fc[0]), double(fc[1]), double(fc[2]),
+                 int(game::Opt().fog), s.rs[kRsTextureFactor]);
+        }
+        if (sh.prog) {
+            std::string v4 = "absent";
+            if ((a.regs >> 4) & 1) {
+                const VertexElement& e = a.elements[4];
+                const VertexBuffer& b = a.buffers[e.buffer];
+                char w[160];
+                std::snprintf(w, sizeof(w), "fmt=%u buf=%u off=%u stride=%u bytes=%u", e.format, e.buffer, e.offset, b.stride, b.bytes);
+                v4 = w;
+                if (b.src && e.offset + 16u <= b.bytes) {
+                    for (int vi = 0; vi < 3 && vi * b.stride + e.offset + 16u <= b.bytes; vi++) {
+                        uint32_t raw[4]; std::memcpy(raw, b.src + vi * b.stride + e.offset, 16);
+                        std::snprintf(w, sizeof(w), " [%08X %08X %08X %08X]", raw[0], raw[1], raw[2], raw[3]);
+                        v4 += w;
+                    }
+                }
+            }
+            LOGI("frame: v4 d=%u regs=%04X decode=%016llX %s guest type=%02X stream=%u off=%u stride=%u raw=%08X %08X %08X %08X", my_draw, a.regs, (unsigned long long)a.decode, v4.c_str(),
+                 g_dbg_v4.type, g_dbg_v4.stream, g_dbg_v4.offset, g_dbg_v4.stride, g_dbg_v4.raw[0], g_dbg_v4.raw[1], g_dbg_v4.raw[2], g_dbg_v4.raw[3]);
+            g_dbg_v4 = {};
+        }
+        if (sh.prog)
+            LOGI("frame: vsc d=%u c5=(%.3f,%.3f,%.3f,%.3f) c191=(%.3f,%.3f,%.3f,%.3f) c190=(%.3f,%.3f,%.3f,%.3f)", my_draw,
+                 double(s.vsc[5][0]), double(s.vsc[5][1]), double(s.vsc[5][2]), double(s.vsc[5][3]),
+                 double(s.vsc[191][0]), double(s.vsc[191][1]), double(s.vsc[191][2]), double(s.vsc[191][3]),
+                 double(s.vsc[190][0]), double(s.vsc[190][1]), double(s.vsc[190][2]), double(s.vsc[190][3]));
+
+        if (a.draw_count == 4 && a.buffer_count && a.buffers[0].src) {
+            // the quad's register 1 (diffuse) and 2 (uv) per vertex, as the input assembler gets them
+            std::string v;
+            const VertexBuffer& b = a.buffers[0];
+            for (uint32_t i = 0; i < 4 && (i + 1) * b.stride <= b.bytes; ++i) {
+                char w[96];
+                const uint8_t* p = b.src + i * b.stride;
+                const VertexElement& e1 = a.elements[1];
+                const VertexElement& e2 = a.elements[2];
+                float uvv[2]{}; std::memcpy(uvv, p + e2.offset, 8);
+                uint32_t col = 0; std::memcpy(&col, p + e1.offset, 4);
+                std::snprintf(w, sizeof(w), " [%08X f%u uv %.3f,%.3f]", col, e1.format, uvv[0], uvv[1]);
+                v += w;
+            }
+            TextureDesc gd{}; const bool gok = DescribeSurface(s.rt, gd) || Describe(s.rt.header, gd);
+            LOGI("frame: quad d=%u stride=%u%s afunc=%u rtfmt=%u guestfmt=%u(%d) tfmt0=%u mag=%u min=%u wide=%.2f", my_draw, b.stride, v.c_str(), SimpleState(s, kMAlphaFunc), k.rtfmt, gd.format, int(gok), unsigned(stages.fmt[0]), s.tss[0][kTssMagFilter], s.tss[0][kTssMinFilter], double(stages.wide[0]));
+        }
+    }
+
     // the rendering
     BeginRender(draw_rt_ ? &draw_rt_->img : nullptr, draw_ds_ ? &draw_ds_->img : nullptr);
     if (draw_rt_) { draw_rt_->drawn = true; draw_rt_->frame = presents_; }  // v21: last present drawn into
@@ -4470,11 +4668,13 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     for (Target* t : {rt, ds})
         if (t) ClearTarget(*t, s, count, rects, flags, color, z, stencil);
+    if (kDebugTools && g_frame_dump == 2) LOGI("frame: clear rt=%08X ds=%08X flags=%X color=%08X z=%.3f st=%u n=%u", rt ? rt->data : 0, ds ? ds->data : 0, flags, color, z, stencil, count);
 }
 
 void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                          uint32_t dst_points) {
     Target* src_t = FindTarget(src, false);
+    if (kDebugTools && g_frame_dump == 2) LOGI("frame: copy %08X -> %08X n=%u drawn=%d", src.data, dst.data, count, src_t ? int(src_t->drawn) : -1);
     // pixels the CPU made: the copy happens in memory, textures and targets pick it up from there
     if (!src_t || !src_t->drawn) {
         if (!CopySurfaceMemory(src, dst, count, src_rects, dst_points)) {
@@ -4872,6 +5072,30 @@ void VulkanBackend::QueueShot(Target& t) {
 }
 
 void VulkanBackend::Present(const Surface& front) {
+    if constexpr (kDebugTools) {
+        static std::chrono::steady_clock::time_point frame_check{};
+        const auto now = std::chrono::steady_clock::now();
+        if (kDebugTools && g_frame_dump == 2) {
+            LOGI("frame: end front=%08X", front.data);
+            if (--g_frame_left <= 0) g_frame_dump = 0;
+        }
+        if (g_frame_dump == 1) g_frame_dump = 2;
+        if (kDebugTools && g_frame_dump == 2) LOGI("frame: begin present=%llu", (unsigned long long)presents_);
+        if (!g_frame_dump && now - frame_check > std::chrono::seconds(1)) {
+            frame_check = now;
+            // "frame.txt": one present in full; "<n> off": n presents, only what is not drawn to the front buffer
+            if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/frame.txt", "r")) {
+                char word[8] = "";
+                g_frame_left = 1;
+                const int got = std::fscanf(f, "%d %7s", &g_frame_left, word);
+                std::fclose(f);
+                std::remove("/storage/emulated/0/Darkwatch/frame.txt");
+                g_frame_offscreen = got == 2 && !std::strcmp(word, "off");
+                g_frame_left = std::clamp(g_frame_left, 1, 600);
+                g_frame_dump = 1;
+            }
+        }
+    }
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
@@ -4950,6 +5174,66 @@ void VulkanBackend::Present(const Surface& front) {
     // 200-line effect budget. The target still holds the previous present's
     // content here: the game rendered this present into the other
     // backbuffer, so the readback is exactly what the effect sampled.
+    if constexpr (kDebugTools) {
+        static std::chrono::steady_clock::time_point goff_check{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - goff_check > std::chrono::seconds(1)) {
+            goff_check = now;
+            if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/hlfog.txt", "r")) {
+                if (std::fscanf(f, "%d", &g_hl_fog) == 1) LOGI("hlfog: %d", g_hl_fog);
+                std::fclose(f);
+                std::remove("/storage/emulated/0/Darkwatch/hlfog.txt");
+            }
+            if (kDebugTools && g_drawfind[3] != 0) {
+                std::string regs; char w[16];
+                for (unsigned r = 0; r < 192; ++r) if (g_drawfind_regs[r]) { std::snprintf(w, sizeof(w), " c%u:%u", r, g_drawfind_regs[r]); regs += w; }
+                LOGI("drawfind: (%.1f %.1f %.1f) %u of %u draws, %.1f per frame%s", g_drawfind[0], g_drawfind[1], g_drawfind[2], g_drawfind_hits, g_drawfind_draws,
+                     g_drawfind_presents ? double(g_drawfind_draws) / g_drawfind_presents : 0.0, regs.c_str());
+                g_drawfind_hits = g_drawfind_draws = g_drawfind_presents = 0; std::memset(g_drawfind_regs, 0, sizeof(g_drawfind_regs));
+            }
+            if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/drawfind.txt", "r")) {
+                if (std::fscanf(f, "%f %f %f %f", &g_drawfind[0], &g_drawfind[1], &g_drawfind[2], &g_drawfind[3]) == 4) LOGI("drawfind: target %.1f %.1f %.1f on=%.0f", g_drawfind[0], g_drawfind[1], g_drawfind[2], g_drawfind[3]);
+                std::fclose(f);
+                std::remove("/storage/emulated/0/Darkwatch/drawfind.txt");
+            }
+            if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/goff.txt", "r")) {
+                if (std::fscanf(f, "%f %f %f %f %f %f", &g_goff[0], &g_goff[1], &g_goff[2], &g_goff[3], &g_goff[4], &g_goff[5]) >= 2) LOGI("goff: %.2f %.2f %.2f %.2f %.2f %.2f", g_goff[0], g_goff[1], g_goff[2], g_goff[3], g_goff[4], g_goff[5]);
+                std::fclose(f);
+                std::remove("/storage/emulated/0/Darkwatch/goff.txt");
+            }
+        }
+    }
+    // android debug: /storage/emulated/0/Darkwatch/target.txt lists target addresses, saved as t_<addr>.ppm at present
+    if constexpr (kDebugTools) {
+        static std::chrono::steady_clock::time_point target_check{};
+        const auto now = std::chrono::steady_clock::now();
+        FILE* f = nullptr;
+        if (now - target_check > std::chrono::seconds(1) && (target_check = now, f = std::fopen("/storage/emulated/0/Darkwatch/target.txt", "r"))) {
+            unsigned addr;
+            std::vector<unsigned> list;
+            while (std::fscanf(f, "%x", &addr) == 1) list.push_back(addr);
+            std::fclose(f);
+            std::remove("/storage/emulated/0/Darkwatch/target.txt");
+            for (unsigned at : list) {
+                auto it = targets_.find(TargetMapKey(at, false));
+                if (it == targets_.end()) { LOGI("frame: target %08X not found", at); continue; }
+                Target& t = it->second;
+                Image down;
+                Image* src = CopySource(t, down);
+                std::vector<uint8_t> px;
+                const bool ok = src && ReadBack(*src, t.gw, t.gh, px);
+                Destroy(down);
+                char name[96];
+                std::snprintf(name, sizeof(name), "/storage/emulated/0/Darkwatch/t_%08X.ppm", at);
+                if (FILE* o = ok ? std::fopen(name, "wb") : nullptr) {
+                    std::fprintf(o, "P6 %u %u 255\n", t.gw, t.gh);
+                    for (size_t i = 0; i < size_t(t.gw) * t.gh; ++i) { const uint8_t c[3]{px[i * 4 + 2], px[i * 4 + 1], px[i * 4]}; std::fwrite(c, 1, 3, o); }
+                    std::fclose(o);
+                }
+                LOGI("frame: target %08X %ux%u (host %ux%u) frame=%llu saved=%d", at, t.gw, t.gh, t.w, t.h, (unsigned long long)t.frame, int(ok));
+            }
+        }
+    }
     if (g_effect_target_pending && g_effect_total < kEffectCap) {
         auto now = std::chrono::steady_clock::now();
         if (now - g_effect_target_last >= std::chrono::seconds(1)) {

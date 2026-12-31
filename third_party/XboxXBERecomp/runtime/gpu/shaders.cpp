@@ -749,6 +749,9 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     if (pretransformed) {
         s += "    float4 rhw = " + v(0, "float4(0,0,0,1)") + ";\n";
         s += "    float w = rhw.w == 0 ? 1 : 1 / rhw.w;\n";
+        // Mali throws away triangles whose w is next to nothing: Darkwatch clears its fading enemies' target with a quad of
+        // rhw 1e6, and without it their old frames piled up. Real geometry never comes this near the eye
+        s += "    if (abs(w) < 1e-3) w = w < 0 ? -1e-3 : 1e-3;\n";
         s += "    oPos = float4(rhw.xy, rhw.z / surf.z, w);\n";
     } else {
         s += "    float4 ip = float4(" + v(0, "float4(0,0,0,1)") + ".xyz, 1);\n";

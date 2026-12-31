@@ -1,3 +1,4 @@
+#include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include <algorithm>
 #include <array>
@@ -304,6 +305,18 @@ bool DarkwatchOriginalContentReady() {
         {"D:\\LvlSingl.pck", 207710373, "ee1af353ad47b929b019e0b75ec605d980e8ef96466fb304277199665b4feaf5"},
         {"D:\\audio.pck", 137741272, "ffa551a20dbe3abf0eb6359011fe62a693f7f8b67822920f2bb9d31fe77c2d43"},
     }};
+#ifndef _WIN32
+    // Played from the disc image there are no loose files to open and hash: the three archives as the disc lists them.
+    // Without this every phone with an .iso was told its characters were unavailable.
+    static const bool on_disc = [&] {
+        const auto* disc = kernel::MountedDisc();
+        return disc && std::all_of(pins.begin(), pins.end(), [&](const ArchivePin& pin) {
+            const auto* file = disc->Find(std::string_view(pin.guest_path).substr(3));
+            return file && !file->dir && file->size == pin.size;
+        });
+    }();
+    if (on_disc) return true;
+#endif
     static const CharacterArchiveSet content(pins);
     return content.ready;
 }

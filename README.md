@@ -13,7 +13,7 @@ included.
 > [Black-Android](https://github.com/RanggaCasper/Black-Android) by
 > RanggaCasper. Full credits: [CREDITS.md](CREDITS.md).
 
-## This fork (VeroSilvaa) — v3.11
+## This fork (VeroSilvaa) — v3.12
 
 Changes on top of CowKillers/darkwatch-android v29, tested on a Xiaomi
 2303ERA42L (Android 15):
@@ -22,8 +22,12 @@ Changes on top of CowKillers/darkwatch-android v29, tested on a Xiaomi
   half their position, toward the top-left corner: the viewport constants
   (c-38/c-37) were scaled by the 0.5 multisample factor although the host never
   allocates the supersampled surface (`android/src/d3d/d3d8.cpp`).
-- **COOPERATIVE LAN** in Multiplayer → Select Mode (below COOPERATIVE): host or
-  join over Wi-Fi, two devices, in windows drawn in the game's own style.
+- **COOPERATIVE LAN** in Multiplayer → Select Mode (below COOPERATIVE): the
+  whole campaign on two devices over Wi-Fi. The host picks chapter and
+  difficulty, each player a character, and both keep their progress. Both
+  devices need the same version. Tested on a Galaxy A15 with an emulator.
+- **Mali GPUs**: no more ghost columns left by fading enemies. An input thread
+  that kept a CPU core busy in every level now sleeps while idle.
 - **Brazilian Portuguese**: the release APK carries the PT-BR fan text and
   installs it on first start; a phone set to Portuguese starts in PT-BR, and
   Options → Graphics → Language switches it (restart). The port's new menus are

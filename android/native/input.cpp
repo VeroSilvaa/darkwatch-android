@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include <SDL3/SDL.h>
 
 #include "app/app.h"
+#include "common/debug_tools.h"
 #include "common/darkwatch_host_input.h"
 #include "common/darkwatch_sdl_keys.h"
 #include "common/options.h"
@@ -782,6 +785,41 @@ void Init() {
 // reads it to gate the `aim: draw` log. Set in Poll() below.
 bool AimHeld() { return g_aim_held.load(std::memory_order_relaxed); }
 
+// android debug: a scripted controller. /storage/emulated/0/Darkwatch/pad.txt holds lines "<port> <buttons hex>
+// <lx> <ly> <rx> <ry>", buttons as the input: log's mask (low byte digital, high byte A B X Y RB LB LT RT). A port
+// with a line is connected and plays it; with no file nothing changes. Written over adb to test co-op unattended.
+struct ScriptPad { bool on = false; uint16_t buttons = 0; int16_t lx = 0, ly = 0, rx = 0, ry = 0; };
+ScriptPad g_script[4];
+void ReadScript() {
+    if constexpr (!kDebugTools) return;
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::milliseconds(30)) return;
+    last = now;
+    ScriptPad next[4];
+    if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/pad.txt", "r")) {
+        int port, lx, ly, rx, ry; unsigned buttons;
+        char line[128];
+        while (std::fgets(line, sizeof(line), f))
+            if (std::sscanf(line, "%d %x %d %d %d %d", &port, &buttons, &lx, &ly, &rx, &ry) == 6 && port >= 0 && port < 4)
+                next[port] = {true, uint16_t(buttons), int16_t(lx), int16_t(ly), int16_t(rx), int16_t(ry)};
+        std::fclose(f);
+    }
+    for (int i = 0; i < 4; ++i) g_script[i] = next[i];
+}
+void ApplyScript(int port, Pad& p) {
+    if constexpr (!kDebugTools) return;
+    if (port < 0 || port >= 4 || !g_script[port].on) return;
+    const auto& s = g_script[port];
+    p.connected = true;
+    p.buttons |= s.buttons & 0xFF;
+    for (unsigned i = 0; i < 8; ++i) if (s.buttons & (1u << (i + 8))) p.analog[i] = 0xFF;
+    if (s.lx) p.lx = s.lx;
+    if (s.ly) p.ly = s.ly;
+    if (s.rx) p.rx = s.rx;
+    if (s.ry) p.ry = s.ry;
+}
+
 Pad Poll(int port, bool notify_title) {
     Pad p;
     bool captured = false;
@@ -791,6 +829,8 @@ Pad Poll(int port, bool notify_title) {
         if (port == 0) SelectSinglePlayerController(updated);
         const int physical = PhysicalPort(port);
         p = ReadPhysical(physical);
+        ReadScript();
+        ApplyScript(port, p);
         if (logx::SessionEnabled() && port >= 0 && port < 4) {
             static uint32_t previous[4]{~0u, ~0u, ~0u, ~0u};
             const uint32_t state = ButtonMask(p) | (uint32_t(p.connected) << 16);

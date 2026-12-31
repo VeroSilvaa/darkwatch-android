@@ -142,7 +142,8 @@ final class UpdateChecker {
             line = line.trim();
             if (line.startsWith("**Full Changelog**") || (line.startsWith("## ") && sb.length() > 0)) break;
             if (!line.startsWith("* ") && !line.startsWith("- ")) continue;
-            line = line.substring(2).replaceAll(" by @\\S+ in https://\\S+$", "").replaceAll(" in https://\\S+$", "");
+            line = line.substring(2).replaceAll(" by @\\S+ in https://\\S+$", "").replaceAll(" in https://\\S+$", "")
+                    .replace("**", "");  // markdown bold, which a plain dialog would show as is
             if (++lines > 10) {
                 sb.append("• …\n");
                 break;

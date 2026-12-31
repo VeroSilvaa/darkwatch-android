@@ -1,6 +1,7 @@
 #include "campaign_replay.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "common/lan_mode.h"
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -8,11 +9,13 @@
 X86_EXTERN_FUNC(__imp__sub_000CACD2);
 X86_EXTERN_FUNC(__imp__sub_000CABC8);
 
+bool DarkwatchCampaignReplayLan(const X86Context& ctx, uint8_t* base, uint32_t game, uint32_t profile);
 namespace {
 struct SavedProfile { uint32_t live = 0, copy = 0, identity = 0; };
 struct Replay {
     uint8_t* base = nullptr;
     uint32_t game = 0, count = 0;
+    bool lan = false;  // one player here, the other on their own phone
     std::array<SavedProfile, 2> profiles{};
 } replay;
 std::atomic<bool> failure_notice{false};
@@ -101,6 +104,25 @@ void Destroy(X86Context& call, const Replay& state) {
 bool Finish(X86Context& ctx, uint8_t* base) {
     if (!replay.count) return true;
     if (replay.base != base || !Stack(ctx, base)) return false;
+    if (replay.lan) {
+        auto call = ctx;
+        const auto& profile = replay.profiles[0];
+        uint32_t identity;
+        uint32_t held = 0; Read(base, replay.game + 0x44, held);
+        bool live = false;  // still the profile of a player of this game
+        for (unsigned i = 0; i < held && i < 2; ++i) {
+            call.ecx = replay.game + 0x40;
+            live |= kernel::CallGuest(call, 0xF9A4D, {i}) + 0x9C == profile.live;
+        }
+        if (live && Profile(base, profile.live) && Profile(base, profile.copy) &&
+            Read(base, profile.live + 0x68, identity) && identity == profile.identity) {
+            call.ecx = profile.copy; kernel::CallGuest(call, 0xC8CE0, {profile.live});
+            call.ecx = profile.live; kernel::CallGuest(call, 0xC9056, {profile.copy});
+        }
+        Destroy(call, replay);
+        replay = {};
+        return true;
+    }
     uint32_t game, count; std::array<uint32_t, 2> profiles{};
     if (!Players(ctx, base, game, count, profiles, true) || game != replay.game) return false;
     // Only still-owned player records can be restored. Menu teardown may have
@@ -146,6 +168,18 @@ bool DarkwatchCampaignReplayBegin(X86Context& ctx, uint8_t* base) {
     if (!Read(base, ctx.ecx, type) || type != 0x429B80 || !Read(base, ctx.ecx + 0x70, mode) || mode != 0 ||
         !Read(base, ctx.ecx + 0x58, menu) || !Read(base, menu + 0x68, selected) || selected != ctx.ebx ||
         selected >= 65535 || !Finish(ctx, base)) return Reject();
+    int phase; unsigned members; bool loading, failed;
+    DarkwatchLanStatus(phase, members, loading, failed);
+    if (DarkwatchLanGetLobby().choosing && phase == 5 && members == 2 && !loading) {
+        // COOPERATIVE LAN: the page belongs to this phone's player alone, the first of the game's records
+        auto call = ctx; uint32_t game;
+        if (!Read(base, 0x4AC9A0, game)) return Reject();
+        call.ecx = game + 0x40;
+        const auto player = kernel::CallGuest(call, 0xF9A4D, {0});
+        uint16_t count;
+        if (!player || !Read(base, player + 0x9C + 0x5C, count) || selected >= count) return Reject();
+        return DarkwatchCampaignReplayLan(ctx, base, game, player + 0x9C) ? false : Reject();
+    }
     Replay pending; std::array<uint32_t, 2> profiles{};
     if (!Players(ctx, base, pending.game, pending.count, profiles)) return Reject();
     for (unsigned i = 0; i < pending.count; ++i) {
@@ -165,6 +199,23 @@ bool DarkwatchCampaignReplayBegin(X86Context& ctx, uint8_t* base) {
     }
     replay = pending;
     return false;
+}
+
+// COOPERATIVE LAN: an earlier chapter played again. Only this phone's own profile is kept, by the same copy
+bool DarkwatchCampaignReplayLan(const X86Context& ctx, uint8_t* base, uint32_t game, uint32_t profile) {
+    auto call = ctx;
+    if (!Finish(call, base) || !Stack(ctx, base) || !Profile(base, profile)) return false;
+    Replay pending; pending.base = base; pending.game = game; pending.count = 1; pending.lan = true;
+    call = ctx; call.esp -= 0x200;
+    const auto copy = kernel::CallGuest(call, 0x24C546, {0x6C});
+    if (!copy) return false;
+    call.ecx = copy; kernel::CallGuest(call, 0xCAAEF, {});
+    pending.profiles[0] = {profile, copy, 0};
+    Read(base, profile + 0x68, pending.profiles[0].identity);
+    call.ecx = copy; kernel::CallGuest(call, 0xC9056, {profile});
+    if (!Profile(base, copy)) { Destroy(call, pending); return false; }
+    replay = pending;
+    return true;
 }
 
 bool DarkwatchCampaignReplayFinish(X86Context& ctx, uint8_t* base) {

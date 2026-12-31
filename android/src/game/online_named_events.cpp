@@ -1,6 +1,7 @@
 #include "cpu/x86_context.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "common/lan_mode.h"
 
 #ifndef XBE_RELEASE
 #include <cstdio>
@@ -51,7 +52,7 @@ bool Ours(const X86Context& ctx, const uint8_t* base) {
     DarkwatchOnlineEventRecord("campaign-named-event-invalid", event, a, b);
     std::fputs("Online campaign named-event contract failed; see the diagnostic trace.\n", stderr);
     std::fflush(stderr);
-    std::_Exit(3);
+    DarkwatchLanStopped("event", event);
 }
 }
 

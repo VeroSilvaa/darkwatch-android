@@ -286,3 +286,20 @@ bool FindGame(GameFiles& game) {
 }
 
 }  // namespace app
+
+// The LAN code's last way out: the level's state is broken and its callers cannot go on. The process used to just end,
+// as a crash would look; now the launcher comes back and says that the session stopped, and where.
+[[noreturn]] void DarkwatchLanStopped(const char* where, unsigned reason) {
+    LOGI("lan: session stopped: %s %u", where, reason);
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (env && activity) {
+        char text[64];
+        std::snprintf(text, sizeof(text), "%s %u", where, reason);
+        jclass cls = env->GetObjectClass(activity);
+        const auto m = env->GetMethodID(cls, "lanStopped", "(Ljava/lang/String;)V");
+        if (m) env->CallVoidMethod(activity, m, env->NewStringUTF(text));
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    std::_Exit(3);
+}

@@ -1,3 +1,4 @@
+#include "common/online_area_destinations.h"
 #include "cpu/x86_context.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
@@ -7,7 +8,10 @@
 #include "app/app.h"
 #include "online_session_url.h"
 #include "online_characters.h"
+#include "online_lobby.h"
 #include "lan_mode.h"
+#include "common/debug_tools.h"
+#include <unistd.h>
 #include "core/log.h"
 #include <algorithm>
 #include <atomic>
@@ -119,6 +123,8 @@ bool EnvEnabled() {
 }
 // android: the menu's COOPERATIVE LAN window starts a session while the game runs
 std::atomic<bool> g_lan_started{false};
+std::string g_lan_level, g_lan_slot;  // DarkwatchLanSetChapter before the session starts, or the choice in the lobby
+bool g_lan_chosen = false;            // they came from the lobby: for that session alone
 bool Enabled() { return g_lan_started.load(std::memory_order_acquire) || EnvEnabled(); }
 bool Span(const uint8_t* base, uint64_t at, uint32_t size) {
     if (base != kernel::g_base || !at || !size || at + size > (uint64_t(1) << 32)) return false;
@@ -496,7 +502,13 @@ template<class Invoke> bool PrepareCampaignTitle(Invoke& invoke, uint8_t* base, 
     }
     probe.game = game; probe.session = Word(base, 0x4AF628);
     invoke(0xC8A6B, params);
-    invoke(0x138FA, params, {0x4259AC}); // Original chapter key: WrongTrain.
+    if (g_lan_level.empty()) invoke(0x138FA, params, {0x4259AC}); // Original chapter key: WrongTrain.
+    else {
+        const auto text = probe.scratch + 1200;
+        std::memcpy(base + text, g_lan_level.c_str(), g_lan_level.size() + 1);
+        invoke(0x138FA, params, {text});
+        LOGI("lan: chapter %s area %s", g_lan_level.c_str(), g_lan_slot.empty() ? "(start)" : g_lan_slot.c_str());
+    }
     Put(base, params + 0x20, 0);
     invoke(0xC21A2, game, {0});
     const auto configured = invoke(0xC36F4, game, {params});
@@ -594,9 +606,13 @@ template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, 
         if (probe.role == 1 && !(invoke(0x1C29E4, 0) & 255)) return;
         // android: the host starts the campaign by its INICIAR button, not as soon as the client is in
         if (probe.role == 1 && !probe.start_requested.load()) {
-            if (!probe.lobby_ready.exchange(true)) Record("campaign-lobby-ready");
+            if (!probe.lobby_ready.load()) {
+                probe.lobby_ready = true; Record("campaign-lobby-ready");
+            }
             return;
         }
+        // the client answers with the same choice before anything starts
+        if (probe.role == 1 && DarkwatchOnlineLobbyWord() && !DarkwatchOnlineLobbyAgreed()) return;
         Record("campaign-roster-ready", Word(base, roster + 0x2C), Word(base, stats + 0x2C), Word(base, roster + 0xCC));
         if (probe.role == 1) {
             invoke(0xFACAA, pm);
@@ -615,9 +631,27 @@ template<class Invoke> void CampaignStep(const X86Context& ctx, Invoke& invoke, 
         }
         Record("campaign-countdown-complete", Word(base, record + 0x10C), Word(base, record + 0x114), Word(base, game + 0x4C));
         invoke(0xF9409, pm);
-        probe.loading = true; probe.campaign_stage = 3;
+        probe.loading = true; probe.campaign_stage = 3; DarkwatchOnlineCharactersFreeze();
         darkwatch::lan::Advertise(false);
+        const char* chosen_level = nullptr; const char* chosen_slot = nullptr;
+        if (DarkwatchOnlineLobbyWord()) {
+            if (!DarkwatchOnlineLobbyApply(ctx, base, game, record + 0x9C, chosen_level, chosen_slot)) {
+                Record("campaign-lobby-choice-invalid", DarkwatchOnlineLobbyWord()); Phase(9); return;
+            }
+            g_lan_level = chosen_level; g_lan_slot = chosen_slot; g_lan_chosen = true;
+            const auto text = probe.scratch + 1200, name = probe.scratch + 1100;
+            std::strcpy(reinterpret_cast<char*>(base + text), chosen_level);
+            invoke(0x138FA, name, {text});
+            invoke(0x129DF, game, {name}); invoke(0x129DF, game + 0xF0, {name});
+            invoke(0x11C1A, name); Put(base, name, 0);
+        }
+        if (!g_lan_slot.empty()) {
+            const auto text = probe.scratch + 1264;
+            std::memcpy(base + text, g_lan_slot.c_str(), g_lan_slot.size() + 1);
+            invoke(0x138FA, probe.scratch + 1100, {text});
+        }
         invoke(0xC58BB, loader, {game, probe.scratch + 1100, 0});
+        if (!g_lan_slot.empty()) { invoke(0x11C1A, probe.scratch + 1100); Put(base, probe.scratch + 1100, 0); }
         Record("campaign-load-requested", Word(base, loader + 8), Word(base, loader + 0xC));
     }
     if (probe.campaign_stage == 3) {
@@ -926,7 +960,7 @@ void Step(const X86Context& ctx, uint8_t* base) {
             Record("membership-count", count, valid, invoke(0x186A30, 0) & 255);
 
             probe.members = count;
-            if (count >= 2) probe.had_peer = true;
+            if (count >= 2 && probe.phase < 7) probe.had_peer = true;
             const auto data = Word(base, Word(base, 0x4B0864));
             uint16_t locals = 0, total = 0;
             Read(base, 0x4B08A8, locals); Read(base, uint64_t(data) + 0x88, total);
@@ -1008,7 +1042,7 @@ X86_FUNC(sub_001EB3D6) {
         ctx.esp < 0x10000 || !Span(base, ctx.esp - 0x10000, 0x10000)) return;
     const auto owner = Word(base, 0x4B4FC0), loader = Word(base, 0x4ACFBC);
     const auto state = Word(base, uint64_t(loader) + 8);
-    if (!Span(base, owner, 0x68) || !Span(base, loader, 0x74) || (state != 3 && state != 4)) return;
+    if (!Span(base, owner, 0x68) || !Span(base, loader, 0x74)) return;
     probe.movie_pumping = true;
     struct Reset { ~Reset() { probe.movie_pumping = false; } } reset;
     X86Context call = ctx;
@@ -1018,6 +1052,8 @@ X86_FUNC(sub_001EB3D6) {
     // Blocking campaign movies otherwise exceed the native ten-second peer timeout.
     invoke(0x17CBF0, 0);
     if (probe.phase != 5 || Word(base, 0x4B4FC0) != owner || Word(base, 0x4AF628) != probe.session) return;
+    // The movie at the end of a chapter plays before the next level's load begins (another loader state), and needs the
+    // same two calls: with the transport alone the other player was still lost on arriving.
     invoke(0xCD3F3, 0);
     ++probe.movie_passes;
     const auto now = Clock::now();
@@ -1028,9 +1064,60 @@ X86_FUNC(sub_001EB3D6) {
         Record("campaign-movie-service", probe.movie_passes, count, state);
     }
 }
+// The client takes the host's game settings (level name, start place) each time the host's settings object arrives (D47E4).
+// They name the level the session was made with, WrongTrain, not the one chosen in the lobby. One that arrived between the
+// loader naming the level (C5983) and the level's start (C3E34) left the client calling Deadfall "WrongTrain": the two
+// phones never agreed on the level, and with that no trigger, enemy, event or render world of the partner was shared
+// (invisible partner, 2026-12-31). Once the level is loading each phone already has the name: a late one is dropped.
+X86_EXTERN_FUNC(__imp__sub_000C35B1);
+namespace { uint32_t g_settings_object = 0; }
+X86_FUNC(sub_000C35B1) {
+    if (Word(base, ctx.esp) == 0xD47E9 && Enabled() && probe.campaign && probe.role == 2) {
+        g_settings_object = Word(base, uint64_t(ctx.esp) + 4);
+        static const bool off = kDebugTools && !access("/sdcard/Darkwatch/aviso_sem", F_OK);  // debug: the bug as it was
+        if (probe.campaign_stage >= 3 && !off) {
+            static unsigned told = 0;
+            if (told++ < 16) LOGI("lan: the host's settings arrived with the level already loading: dropped");
+            ctx.esp += 8; return;
+        }
+    }
+    __imp__sub_000C35B1(ctx, base);
+}
+// debug (aviso_tarde in the Darkwatch folder): that late arrival, every time, just before the level starts
+void DarkwatchDebugLateSettings(const X86Context& ctx, uint8_t* base) {
+    if (!kDebugTools || !g_settings_object || access("/sdcard/Darkwatch/aviso_tarde", F_OK)) return;
+    X86Context call = ctx; call.esp -= 512;
+    const uint32_t frame[]{0xD47E9, g_settings_object}; call.esp -= 8;
+    std::memcpy(base + call.esp, frame, sizeof(frame));
+    call.ecx = Word(base, 0x4AC9A0);
+    LOGI("debug: the host's settings delivered late");
+    sub_000C35B1(call, base);
+}
 X86_FUNC(sub_000C244F) {
     const auto game = ctx.ecx, caller = Word(base, ctx.esp);
     __imp__sub_000C244F(ctx, base);
+    // item 5: the HUD setup (DBF7A) builds the teammate element (the partner's green reticle and cross) only for
+    // co-op, its teammate test DDD4C (DDDA2) takes a category-3 player as a teammate only in co-op, and the icon
+    // over a teammate's head (DDE35, at DDFD3) is the green FriendlyTeam cross only in co-op; a LAN campaign has
+    // one player per console, so for these three it is co-op too. The level scripts' IsCoop (the Lua binding
+    // IsCoOpGame, F8EA6, at F8EAE) is the fourth: WrongTrain_B_ActiveViewMyEnd hands the weapons, HUD and view back
+    // to Player0 and, only when IsCoop, to Player1, which is the client's own player (its controls froze there)
+    // The fifth is the event that gives a power (105B42, at 105B63): in co-op to every player, else to Player0 alone,
+    // so when Jericho turns vampire in WrongTrain_B only the host got the shield and its yellow blood bar
+    // The sixth is the level scripts' message box (CreateMessageBox F9226, at F9293, and its hold on the first player's
+    // view F8B67, at F8B77): one player's trigger also runs on the other phone, whose first player is a copy with no
+    // view, and the client crashed there (M03_Cemetery); co-op holds nobody
+    // The last three are the damage rules: a player's shot on the partner has its own scale (AC829, AC9AA) and a player
+    // takes no extra from where the shot lands (B02D7)
+    // and a dead partner does not block the place where one comes back (CC96E)
+    if ((caller == 0xCC97B || caller == 0xAC82E || caller == 0xAC9AF || caller == 0xB02DC || caller == 0xDBF7F || caller == 0xDDDA7 || caller == 0xDDFD8 || caller == 0xF8EB3 || caller == 0x105B68 ||
+         caller == 0xF8B7C || caller == 0xF9298) && !(ctx.eax & 255) && Enabled() && probe.campaign && Span(base, game, 0x138) &&
+        !Word(base, game + 0xEC) && Word(base, game + 0x44) == 2) {
+        ctx.eax = (ctx.eax & ~255u) | 1;
+        static unsigned told = 0;
+        if (told++ < 12) LOGI("lan: co-op answer for %06X (players here %u)", caller, Word(base, game + 0x4C));
+        return;
+    }
     if (Enabled() && probe.campaign && probe.phase == 5 &&
         probe.thread_bound && ctx.thread_handle == probe.thread && game == probe.game &&
         (caller == 0xCC408 || caller == 0xCC4ED || caller == 0xC41C8 || caller == 0xF8EB3)) {
@@ -1048,14 +1135,15 @@ X86_FUNC(sub_000C244F) {
         ctx.esp < 0x10000 || !Span(base, ctx.esp - 0x10000, 0x10000)) return;
     // Script IsCoOpGame and campaign state use both peers; camera queries still use one local view.
     constexpr uint32_t callers[]{0xC32BB, 0xCBEA8, 0xCBF00, 0xCBF0F, 0xCB6B1, 0xCB855, 0xC29E3, 0xC3E02, 0x9E4C5,
-                                 0xCC408, 0xC41C8, 0xCC4ED, 0xF8EB3};
+                                 0xCC408, 0xC41C8, 0xCC4ED, 0xF8EB3,
+                                 0xC301A};  // the difficulty's own co-op table: ammunition received, damage, time to respawn
     unsigned path = 0;
     while (path < std::size(callers) && callers[path] != caller) ++path;
     if (path == std::size(callers)) return;
     const auto loader = Word(base, 0x4ACFBC), state = Word(base, uint64_t(loader) + 8);
     if (!Span(base, loader, 0x74) || state < 3 || state > 5) return;
     if (caller == 0xCC408 && state != 5) return;
-    if ((caller == 0xC41C8 || caller == 0xCC4ED) && state != 3) return;
+    if ((caller == 0xC41C8 || caller == 0xCC4ED || caller == 0xC301A) && state != 3) return;
     X86Context call = ctx;
     auto invoke = [&](uint32_t fn, uint32_t self) { call.ecx = self; return kernel::CallGuest(call, fn, {}); };
     uint32_t objects[2]{};
@@ -1064,6 +1152,7 @@ X86_FUNC(sub_000C244F) {
     if (!(probe.coop_paths_seen & (1u << path))) {
         probe.coop_paths_seen |= 1u << path;
         Record("campaign-coop-path", caller, game, state);
+        if (caller == 0xC301A) LOGI("lan: co-op difficulty table loaded");
     }
 }
 namespace {
@@ -1309,21 +1398,22 @@ X86_FUNC(sub_000CBA42) {
                 uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
             return;
         }
-        const bool not_ready = status == 2 && Word(base, helper + 0x44) == ~0u;
+        // 3: the request failed at once (the client asked some milliseconds before the host was in the new level): ask again
+        const bool failed = status == 3 && Clock::now() - started < std::chrono::seconds(20);
+        const bool not_ready = failed || (status == 2 && Word(base, helper + 0x44) == ~0u);
         // The host may still be watching the intro; only its valid spawn reply releases the client.
         if (!owned || (status != 1 && !not_ready) || Clock::now() - started > std::chrono::minutes(5)) {
             Record("campaign-initial-spawn-failed", status, Word(base, helper + 0x44), passes);
-            // shortcut: diagnostic-only abort; production must return a join error before loading.
-            std::_Exit(3);
+            DarkwatchLanStopped("spawn", status);
         }
         if (not_ready && Clock::now() - requested >= std::chrono::milliseconds(100)) {
             // The host can answer before registering its authored co-op spawn point.
             invoke(0xCB2DA, helper); // Native completion disposes the finished request.
-            if (Word(base, helper + 0x4C)) std::_Exit(3);
+            if (Word(base, helper + 0x4C)) DarkwatchLanStopped("spawn", 9);
             invoke(0xCBA42, helper);
             request = Word(base, helper + 0x4C);
             requested = Clock::now();
-            Record("campaign-initial-spawn-retry", request, passes);
+            Record("campaign-initial-spawn-retry", request, passes, failed);
         }
         // Keep the stack helper alive until its host-selected spawn result arrives.
         invoke(0x17CBF0, 0);
@@ -1388,6 +1478,12 @@ X86_FUNC(sub_001C1799) {
         if (!recorded) { recorded = true; Record("campaign-lan-loader-status", ctx.eax, probe.session, Word(base, roster + 0x2C)); }
         ctx.eax = 1;
     }
+}
+// The game leaves a lost online match for its Xbox Live menu (screen 6), which a LAN game never came from: main menu (1).
+X86_EXTERN_FUNC(__imp__sub_000C5885);
+X86_FUNC(sub_000C5885) {
+    if (Enabled() && base == kernel::g_base && probe.title_online && Word(base, uint64_t(ctx.esp) + 4) == 6) Put(base, ctx.esp + 4, 1);
+    __imp__sub_000C5885(ctx, base);
 }
 X86_FUNC(sub_000C326C) {
     const bool restore_timing = Enabled() && probe.campaign && probe.title_online &&
@@ -1461,6 +1557,12 @@ X86_FUNC(sub_0016EEC0) {
 }
 
 // android: COOPERATIVE LAN from the Select Mode popup
+bool DarkwatchLanSetChapter(const std::string& level, const std::string& slot) {
+    for (const auto& area : kOnlineAreas)
+        if (level == area.level && (slot.empty() || slot == area.slot)) { g_lan_level = level; g_lan_slot = slot; return true; }
+    return false;
+}
+void DarkwatchLanChapter(std::string& level, std::string& slot) { level = g_lan_level; slot = g_lan_slot; }
 bool DarkwatchLanStart(int role) {
     if ((role != 1 && role != 2) || EnvEnabled()) return false;
     // one session at a time; but a session that reached the campaign is over once Select Mode is back (the
@@ -1481,6 +1583,8 @@ bool DarkwatchLanStart(int role) {
     probe.loading = false; probe.title_online = false; probe.participant = 0;
     probe.started = probe.changed = Clock::now();
     probe.failed = false; probe.members = 0;
+    DarkwatchOnlineLobbyReset();
+    if (g_lan_chosen) { g_lan_level.clear(); g_lan_slot.clear(); g_lan_chosen = false; }
     probe.start_requested = false; probe.lobby_ready = false; probe.had_peer = false; probe.peer_lost = false;
     probe.quit_game = false; probe.quitting = false;
     { std::lock_guard lock(probe.mutex); probe.local_name.clear(); probe.peer_name.clear(); }
@@ -1516,10 +1620,15 @@ void DarkwatchLanRequestStart() {
     if (probe.role == 1 && probe.lobby_ready.load() && !probe.start_requested.exchange(true)) Record("campaign-start-requested");
 }
 bool DarkwatchLanStartRequested() { return probe.lobby_ready.load() && !probe.start_requested.load(); }
+bool DarkwatchLanStarting() { return probe.phase == 5 && probe.members >= 2 && !probe.failed && (probe.role == 1 ? probe.start_requested.load() : DarkwatchOnlineLobbyWord() != 0); }
 void DarkwatchLanCancel() {
+    if (DarkwatchLanStarting()) return;
     if (!g_lan_started.load() || probe.loading.load()) return;
     const int phase = probe.phase.load();
-    if (phase >= 1 && phase <= 5) { probe.phase = 7; probe.changed = Clock::now(); }
+    if (phase >= 1 && phase <= 5) {
+        probe.had_peer = false;  // leaving by choice: only the other player is told
+        probe.phase = 7; probe.changed = Clock::now();
+    }
 }
 #endif
 

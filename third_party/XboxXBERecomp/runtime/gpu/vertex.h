@@ -31,6 +31,10 @@ struct VertexElement {
     uint16_t offset = 0;
 };
 
+// android debug: register 4 of the last converted draw, as the title's declaration and stream gave it
+struct DebugV4 { uint32_t type = 0, stream = 0, offset = 0, stride = 0; uint32_t raw[4] = {}; };
+inline DebugV4 g_dbg_v4;
+
 // one draw's vertices and indices as the input assembler takes them
 struct Assembled {
     std::vector<float> vertices;    // converted path: vertex_count * regs * 4

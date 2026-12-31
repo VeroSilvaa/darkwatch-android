@@ -211,12 +211,62 @@ bool Restore(X86Context& ctx, uint8_t* base, Snapshot& snap, const Player& playe
     }
     s.Invoke(0x953B6, player.inventory); return true;
 }
+
+// A respawned player gets the default loadout, with the three vampire powers, even in a level whose script took
+// them away at the start: the levels' own Coop_Restore scripts put back the health, the hidden blood bar and the
+// dynamite but forget these. A power the old body did not have stays off on the new one.
+constexpr const char* kPowers[]{"VampireShieldRune", "BloodVisionRune", "VampireJumpRune"};
+struct Power { uint32_t actor = 0, count = 0; };
+std::array<Power, 3> Powers(const uint8_t* base, const Player& p) {
+    std::array<Power, 3> found{};
+    for (unsigned i = 0; i < p.count; ++i) {
+        uint32_t slot = 0, type = 0, entries = 0; uint16_t n = 0;
+        if (!Read(base, uint64_t(p.slots) + i * 4, slot) || !Read(base, slot, type) || type != 0x41F178 ||
+            !Read(base, uint64_t(slot) + 0xC, n) || !n || n > 64 ||
+            !Read(base, uint64_t(slot) + 0x10, entries) || !Span(base, entries, n * 16)) continue;
+        for (unsigned j = 0; j < n; ++j) {
+            uint32_t actor = 0, item = 0, count = 0; std::string name;
+            if (!Read(base, uint64_t(entries) + j * 16, actor) || !actor || !Text(base, uint64_t(actor) + 0x50, name)) continue;
+            for (unsigned k = 0; k < found.size(); ++k)
+                if (name == kPowers[k] && Component(base, actor, k ? 0x423380 : 0x423788, item) &&
+                    Read(base, uint64_t(item) + 0x78, count)) found[k] = {actor, count};
+        }
+    }
+    return found;
+}
+struct PowersOff { const uint8_t* base = nullptr; uint32_t game = 0; unsigned mask = 0; };
+std::array<PowersOff, 2> powers_off;
+void NotePowers(const uint8_t* base, uint32_t game, uint32_t actor) {
+    for (unsigned i = 0; i < powers_off.size(); ++i) {
+        Player p;
+        if (!Resolve(base, i, p) || p.game != game || p.actor != actor) continue;
+        powers_off[i] = {base, game, 0};
+        const auto powers = Powers(base, p);
+        for (unsigned k = 0; k < powers.size(); ++k) if (powers[k].actor && !powers[k].count) powers_off[i].mask |= 1u << k;
+        return;
+    }
+}
+void KeepPowersOff(const X86Context& ctx, uint8_t* base, unsigned ordinal, uint32_t actor) {
+    const auto off = powers_off[ordinal]; powers_off[ordinal] = {};
+    Player p;
+    if (!off.mask || off.base != base || !Resolve(base, ordinal, p) || p.game != off.game || p.actor != actor) return;
+    const auto powers = Powers(base, p);
+    for (unsigned k = 0; k < powers.size(); ++k) {
+        if (!(off.mask & (1u << k)) || !powers[k].actor || !powers[k].count) continue;
+        Scratch s(ctx, base);
+        Put(base, s.at, 0x41E948); Put(base, s.at + 4, 0x18F);  // SetInventoryItemCount 0, as the level script sends it
+        s.Invoke(0x216560, powers[k].actor, {s.at});
+        LOGI("Co-op player %u respawned without %s, as before dying", ordinal + 1, kPowers[k]);
+    }
+}
 } // namespace
 
-void DarkwatchResetRespawnWeapons() { pending = {}; }
+void DarkwatchResetRespawnWeapons() { pending = {}; powers_off = {}; }
 
 X86_FUNC(sub_000C32AD) {
     Snapshot snapshot; uint32_t caller = 0, actor = 0;
+    if (Stack(ctx, base) && Read(base, ctx.esp, caller) && caller == 0xA93C2 && Read(base, uint64_t(ctx.esp) + 4, actor))
+        NotePowers(base, ctx.ecx, actor);
     if (!collecting && darkwatch::GetCarryAllWeapons() && Stack(ctx, base) &&
         Read(base, ctx.esp, caller) && caller == 0xA93C2 && Read(base, uint64_t(ctx.esp) + 4, actor)) {
         for (unsigned i = 0; i < pending.size(); ++i) {
@@ -248,6 +298,9 @@ X86_FUNC(sub_000967C6) {
 X86_FUNC(sub_000C29BF) {
     uint32_t caller = 0, ordinal = 2, type = 0, native_ordinal = 2;
     Snapshot snapshot;
+    const bool respawn = Stack(ctx, base) && Read(base, ctx.esp, caller) && caller == 0xCBCD5 &&
+        Read(base, uint64_t(ctx.esp) + 4, ordinal) && ordinal < powers_off.size();
+    const unsigned respawned = respawn ? ordinal : 2;
     if (!restoring && Stack(ctx, base) && Read(base, ctx.esp, caller) && caller == 0xCBCD5 &&
         Read(base, uint64_t(ctx.esp) + 4, ordinal) && ordinal < pending.size() &&
         Read(base, ctx.esi, type) && type == 0x42576C && Read(base, uint64_t(ctx.esi) + 8, native_ordinal) && native_ordinal == ordinal) {
@@ -258,6 +311,7 @@ X86_FUNC(sub_000C29BF) {
     }
     auto* previous = restoring; restoring = snapshot.bytes.empty() ? nullptr : &snapshot;
     __imp__sub_000C29BF(ctx, base); restoring = previous;
+    if (respawn && ctx.eax) KeepPowersOff(ctx, base, respawned, ctx.eax);
     // Failed native creation can be retried by the same native respawner only.
     if (!ctx.eax && !snapshot.bytes.empty()) pending[snapshot.player.ordinal] = std::move(snapshot);
 }

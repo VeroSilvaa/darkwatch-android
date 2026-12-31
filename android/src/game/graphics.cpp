@@ -1,5 +1,6 @@
 // The VK_* key codes come from the host's own table (src/common/keys.h), not windows.h.
 #include "common/keys.h"
+#include "common/debug_tools.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <algorithm>
@@ -33,6 +34,7 @@
 #include "common/options.h"
 #include "common/language.h"
 #include "common/lan_mode.h"
+#include "online_lobby.h"
 #include <SDL3/SDL.h>
 
 // native/touch.cpp: the touch controls' layout editor, over the screen
@@ -70,6 +72,10 @@ std::atomic<uint32_t> g_lan_owner{0}, g_lan_pending{0};
 uint64_t g_lan_pending_since = 0;
 bool g_lan = false, g_open_lan = false, g_lan_ready = false, g_lan_typing = false;
 int g_lan_page = 0, g_lan_role = 0;
+// the lobby on the local co-op's own windows: this phone's side of the characters page (0 host, 1 client, -1 not shown), and
+// the host's way through the game's chapter pages (1 to open, 3 on them)
+std::atomic<int> g_lan_side{-1}, g_lan_native{0};
+uint64_t g_lan_pop_at = 0;
 bool g_lan_start_shown = false, g_lan_searching = false;
 double g_lan_close_at = 0;  // 0 host or join, 1 the host's address, 2 the session
 char g_lan_ip[32] = {};
@@ -395,7 +401,16 @@ void CharacterNotice() {
     static unsigned previous = 0;
     static double until = 0;
     const unsigned unavailable = DarkwatchCharacterUnavailablePlayers();
-    if (unavailable != previous) {previous = unavailable; until = ImGui::GetTime() + 12;}
+    // every loaded area asks for the characters again: said once, until another choice is made or fails
+    static unsigned told = 0;
+    static auto told_choices = darkwatch::settings::characters();
+    const auto choices = darkwatch::settings::characters();
+    if (choices != told_choices) {told_choices = choices; told = 0;}
+    if (unavailable != previous) {
+        previous = unavailable;
+        if (unavailable & ~told) until = ImGui::GetTime() + 12;
+        told |= unavailable;
+    }
     static double save_notice_until = 0;
     static double campaign_notice_until = 0;
     if (DarkwatchCampaignReplayTakeFailure()) campaign_notice_until = ImGui::GetTime() + 12;
@@ -1007,11 +1022,29 @@ void AudioContent(float scale, bool just_opened) {
         GamepadBack() || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) Close();
 }
 
+// this phone's half of the characters page, sent to the other one
+void LanCharacters(int side, const CoopSetupState& state, const CoopRequest& request) {
+    if (request.back) {
+        if (state.ready[side]) DarkwatchLanLobbyReady(false);
+        else if (!side) DarkwatchLanLobbyOpen(false);  // the host goes back to the waiting room, and the client with it
+        else DarkwatchLanCancel();
+        return;
+    }
+    if (request.character >= 0) DarkwatchLanLobbyCharacter(request.character);
+    if (request.ready >= 0) {
+        if (request.ready) {
+            auto saved = settings::characters();
+            if (saved[0] != state.characters[side]) { saved[0] = state.characters[side]; if (settings::set_characters(saved)) app::Save(); }
+        }
+        DarkwatchLanLobbyReady(request.ready != 0);
+    }
+}
 void CoopContent(float scale, bool just_opened, const CoopSetupState& state) {
     const auto& io = ImGui::GetIO();
     bool split_pending;
     {std::lock_guard lock(g_original_lock); split_pending = g_coop_requests[0].owner || g_coop_requests[1].owner;}
-    const bool split_editable = g_coop_ui_ready && state.connected[0] &&
+    const int side = g_lan_side.load();  // COOPERATIVE LAN: the only half this phone changes
+    const bool split_editable = side < 0 && g_coop_ui_ready && state.connected[0] &&
         !state.ready[0] && !state.ready[1] && !split_pending;
     bool change_split = false;
     if (!just_opened && !io.MouseDown[0] && !ImGui::IsKeyDown(ImGuiKey_Enter) &&
@@ -1063,14 +1096,14 @@ void CoopContent(float scale, bool just_opened, const CoopSetupState& state) {
             centered("Preview unavailable.", name_y + 24, .6f);
         centered(settings::CharacterName(state.characters[player]), name_y, .72f);
         auto pressed = g_coop_pressed[player].exchange(0);
-        if (!player && g_coop_ui_ready) {
+        if ((side < 0 ? !player : int(player) == side) && g_coop_ui_ready) {
             for (const auto [key, bit] : {std::pair{ImGuiKey_UpArrow, 1u}, {ImGuiKey_DownArrow, 2u},
                     {ImGuiKey_LeftArrow, 4u}, {ImGuiKey_RightArrow, 8u}, {ImGuiKey_Enter, 16u},
                     {ImGuiKey_KeypadEnter, 16u}, {ImGuiKey_Space, 16u}, {ImGuiKey_Escape, 32u}})
                 if (ImGui::IsKeyPressed(key, false)) pressed |= bit;
         }
         CoopRequest request;
-        const bool editable = g_coop_ui_ready && state.connected[player] && !pending;
+        const bool editable = g_coop_ui_ready && state.connected[player] && !pending && (side < 0 || int(player) == side);
         const bool character_editable = !state.ready[player] && state.character_available;
         auto& focus = g_coop_focus[player];
         if (just_opened) focus = 0;
@@ -1101,7 +1134,9 @@ void CoopContent(float scale, bool just_opened, const CoopSetupState& state) {
         ImGui::EndDisabled();
         if (editable && (ready || ((pressed & 16) && focus == 2))) {request.ready = state.ready[player] ? 0 : 1; focus = 2;}
         if (editable && (pressed & 32)) {request = {}; request.back = true;}
-        if (!state.connected[player]) centered("CONNECT CONTROLLER", help_y, .5f);
+        if (side >= 0) {
+            if (int(player) == side) centered("ARROWS: MOVE   ENTER: SELECT   ESC: BACK", help_y + 15, .38f);
+        } else if (!state.connected[player]) centered("CONNECT CONTROLLER", help_y, .5f);
         else {
             const float hint_y = help_y;
             ImGui::SetWindowFontScale(.42f);
@@ -1119,11 +1154,13 @@ void CoopContent(float scale, bool just_opened, const CoopSetupState& state) {
         if (request.character >= 0 || request.ready >= 0 || request.back) {
             g_notice = "";
             request.owner = state.owner;
-            std::lock_guard lock(g_original_lock); g_coop_requests[player] = request;
+            if (side >= 0) LanCharacters(side, state, request); else {
+            std::lock_guard lock(g_original_lock); g_coop_requests[player] = request; }
         }
         ImGui::PopID();
     }
     ImGui::SetWindowFontScale(.6f);
+    if (side < 0) {
     ImGui::SetCursorPos({80 * scale, 510 * scale});
     ImGui::TextUnformatted(language::Text("CO-OP SPLIT SCREEN"));
     ImGui::SetCursorPos({440 * scale, 508 * scale});
@@ -1131,6 +1168,7 @@ void CoopContent(float scale, bool just_opened, const CoopSetupState& state) {
     if (MenuButton(view::Snapshot().vertical_split ? "Side by Side" : "Top and Bottom",
                    {460 * scale, 26 * scale}, g_coop_focus[0] == 3)) change_split = true;
     ImGui::EndDisabled();
+    }
     ImGui::SetWindowFontScale(1);
     if (change_split && split_editable) {
         auto selected = view::Snapshot();
@@ -1153,7 +1191,8 @@ void CoopContent(float scale, bool just_opened, const CoopSetupState& state) {
     ImGui::SetCursorPos({720 * scale, 541 * scale});
     if (g_coop_ui_ready && (MenuButton("BACK", {192 * scale, 39 * scale}) ||
         ImGui::IsMouseClicked(ImGuiMouseButton_Right))) {
-        std::lock_guard lock(g_original_lock); g_coop_requests[0] = {state.owner, -1, -1, true};
+        if (side >= 0) LanCharacters(side, state, {state.owner, -1, -1, true});
+        else { std::lock_guard lock(g_original_lock); g_coop_requests[0] = {state.owner, -1, -1, true}; }
     }
     ImGui::PopItemFlag();
 }
@@ -1287,8 +1326,77 @@ void DarkwatchCoopSetupRefresh(uint8_t* base) {
     PublishCoopSetup(darkwatch::QueryCoopSetup(base));
 }
 
+// android debug: autolan.txt in the Darkwatch folder holds "host [chapter]" or "join <host ip> [chapter]": the title and profile pages
+// are passed by scripted START/A, the LAN session starts as soon as Main is up and the host starts the campaign once
+// the client is in. No Select Mode popup, no HOST/JOIN windows. No file, nothing happens: delete it to get them back.
+void AutoLan(input::Pad& pad) {
+    if constexpr (!kDebugTools) return;
+    static int role = -1, tries = 0;
+    static bool menu_seen = false, done = false, hands_off = false;
+    static uint64_t since = 0, retry_at = 0;
+    const uint64_t now = SDL_GetTicks();
+    if (role < 0) {
+        role = 0;
+        if (FILE* f = std::fopen("/storage/emulated/0/Darkwatch/autolan.txt", "r")) {
+            char verb[16] = "", ip[32] = "", chapter[64] = "";
+            int fields = std::fscanf(f, "%15s", verb);
+            const bool join = !std::strncmp(verb, "join", 4);
+            if (join) fields += std::fscanf(f, "%31s", ip);
+            if (std::fscanf(f, "%63s", chapter) != 1) chapter[0] = 0;
+            std::fclose(f);
+            // "<level>" or "<level>/<area>", as in online_area_destinations.h
+            const std::string at = chapter; const auto cut = at.find('/');
+            if (!at.empty() && !DarkwatchLanSetChapter(at.substr(0, cut), cut == at.npos ? "" : at.substr(cut + 1))) {
+                LOGI("autolan: no chapter %s; nothing started", chapter);
+                since = now; return;
+            }
+            if (fields == 1 && !std::strcmp(verb, "hostui")) { role = 1; hands_off = true; }  // stops in the lobby, for its windows
+            else if (fields == 1 && !std::strcmp(verb, "host")) role = 1;
+            else if (fields == 2 && join) {
+                role = 2; hands_off = !std::strcmp(verb, "joinui");
+                std::lock_guard<std::recursive_mutex> ui(app::UiLock());
+                app::Get().join_ip = ip;
+            }
+            LOGI("autolan: %s %s %s", role ? verb : "file not understood", ip, chapter);
+        }
+        since = now;
+    }
+    if (!role || done) return;
+    if (!menu_seen) {
+        if (darkwatch::CharacterMenuOwner(mem::Base())) {
+            menu_seen = true;
+            LOGI("autolan: main menu after %llu ms", (unsigned long long)(now - since));
+        } else {
+            // START and A in turn, 120 ms down every 600 ms
+            const uint64_t t = now - since;
+            if (t % 600 < 120) { if (t / 600 % 2) pad.analog[0] = 0xFF; else pad.buttons |= 0x10; }
+            return;
+        }
+    }
+    int phase; unsigned members; bool loading, failed;
+    DarkwatchLanStatus(phase, members, loading, failed);
+    if (loading) { done = true; LOGI("autolan: campaign loading after %llu ms", (unsigned long long)(now - since)); return; }
+    if (!tries || phase == 9 || failed) {
+        if (now < retry_at) return;
+        if (tries == 5) { done = true; LOGI("autolan: gave up after %d tries", tries); return; }
+        ++tries; retry_at = now + 3000;
+        const bool started = DarkwatchLanStart(role);
+        if (hands_off && started) { OpenLanWindow(darkwatch::CharacterMenuOwner(mem::Base())); g_lan_page = 2; g_lan_role = role; done = true; }
+        LOGI("autolan: %s, try %d%s", role == 1 ? "hosting" : "joining", tries, started ? "" : ": refused");
+        return;
+    }
+    if (role == 1 && members >= 2 && DarkwatchLanStartRequested() && !hands_off) {
+        LOGI("autolan: both in, starting the campaign");
+        DarkwatchLanRequestStart();
+    }
+}
+
+extern bool DarkwatchDebugPointSkips();
 void DarkwatchGraphicsPad(int port, input::Pad& pad) {
     if (port == 0) {
+        AutoLan(pad);
+        // a debug point being loaded goes through the level's scenes by itself, with A
+        if (DarkwatchDebugPointSkips() && SDL_GetTicks() % 700 < 140) pad.analog[0] = 0xFF;
         darkwatch::SyncAudioDevice(mem::Base());
         darkwatch::EnsureDesktopQuitEntry(mem::Base());
         auto coop = darkwatch::QueryCoopSetup(mem::Base());
@@ -1347,9 +1455,35 @@ void DarkwatchGraphicsPad(int port, input::Pad& pad) {
                 g_lan_pending = 0;
             }
         }
+        // the host among the game's own chapter pages: opened over Main, and the LAN window again once Main is back
+        if (const int native = g_lan_native.load()) {
+            static uint32_t main_page = 0;
+            const auto active = darkwatch::CharacterMenuOwner(mem::Base());
+            int phase; unsigned members; bool loading, failed;
+            DarkwatchLanStatus(phase, members, loading, failed);
+            if (native == 1) {
+                main_page = active; g_lan_owner = 0; g_block_release = true;
+                const bool opened = active && DarkwatchOnlineLobbyPage(mem::Base(), LobbyPage::Chapters);
+                LOGI("lan: chapter page %s over %08X", opened ? "opened" : "not opened", active);
+                g_lan_native = opened ? 3 : 0; g_lan_pop_at = SDL_GetTicks() + 700;
+                if (!opened) { DarkwatchLanLobbyChoosing(false); g_lan_pending_since = SDL_GetTicks(); g_lan_pending = main_page; }
+            } else if (loading) { g_lan_native = 0; g_lan_owner = 0; }
+            else if (active && active == main_page && SDL_GetTicks() > g_lan_pop_at) {
+                if (!DarkwatchLanStarting()) DarkwatchLanLobbyChoosing(false);
+                g_lan_native = 0; g_lan_pending_since = SDL_GetTicks(); g_lan_pending = main_page;
+            } else if (DarkwatchLanStarting()) {
+                g_lan_owner = main_page;  // chosen: the pages are gone, the LAN window says it is starting until the load
+            } else if (!active && (phase != 5 || members < 2 || failed) && SDL_GetTicks() > g_lan_pop_at) {
+                // the other player left meanwhile: back to Main, one page at a time
+                if (DarkwatchOnlineLobbyPage(mem::Base(), DarkwatchOnlineLobbyPages(mem::Base()) ? LobbyPage::Close : LobbyPage::Main))
+                    g_lan_pop_at = SDL_GetTicks() + 300;
+                g_lan_owner = 0; main_page = 0;
+            } else if (active && !main_page) g_lan_native = 0;
+            if (!g_lan_native.load() && !DarkwatchLanStarting()) DarkwatchLanLobbyChoosing(false);
+        }
         // Main gone (the campaign loading, or another page): the LAN window goes with it
         const auto lan_owner = g_lan_owner.load();
-        if (lan_owner && darkwatch::CharacterMenuOwner(mem::Base()) != lan_owner) {
+        if (lan_owner && !(g_lan_native == 3 && DarkwatchLanStarting()) && darkwatch::CharacterMenuOwner(mem::Base()) != lan_owner) {
             g_lan_owner = 0;
             g_block_release = true;
         }
@@ -1404,14 +1538,16 @@ void DarkwatchGraphicsPad(int port, input::Pad& pad) {
         if (requested && visual) darkwatch::SetGraphicsSubtitles(mem::Base(), uint32_t(requested >> 1), (requested & 1) != 0);
         if (g_leave && !visual) g_leave = false;
     }
-    if (g_coop_owner && port >= 0 && port < 2) {
+    const int lan_side = port ? -1 : g_lan_side.load();
+    if ((g_coop_owner || lan_side >= 0) && port >= 0 && port < 2) {
+        const int half = lan_side >= 0 ? lan_side : port;
         uint32_t keys = (pad.buttons & 15) | (pad.analog[0] > 30 ? 16 : 0) | (pad.analog[1] > 30 ? 32 : 0);
         if (pad.ly > 16000) keys |= 1;
         if (pad.ly < -16000) keys |= 2;
         if (pad.lx < -16000) keys |= 4;
         if (pad.lx > 16000) keys |= 8;
         if (!keys) g_coop_released[port] = true;
-        if (g_coop_released[port]) g_coop_pressed[port].fetch_or(keys & ~g_coop_held[port]);
+        if (g_coop_released[port]) g_coop_pressed[half].fetch_or(keys & ~g_coop_held[port]);
         g_coop_held[port] = keys;
         const bool connected = pad.connected; pad = {}; pad.connected = connected;
         input::SetActive(false);
@@ -1490,6 +1626,28 @@ void DarkwatchGraphicsUi(double fps) {
     g_characters = g_characters_owner.load() != 0;
     g_quit = g_quit_owner.load() != 0;
     g_lan = g_lan_owner.load() != 0;
+    int lan_side = -1;
+    if (g_lan && g_lan_page == 2 && g_lan_role) {
+        int phase; unsigned members; bool loading, failed;
+        DarkwatchLanStatus(phase, members, loading, failed);
+        const auto lobby = DarkwatchLanGetLobby();
+        if (lobby.open && !lobby.choosing && phase == 5 && members >= 2 && !loading && !failed && !DarkwatchLanStarting() && !g_lan_native) {
+            lan_side = g_lan_role - 1;
+            coop.owner = g_lan_owner.load();
+            coop.characters[lan_side] = settings::Character(lobby.character);
+            coop.characters[1 - lan_side] = settings::Character(lobby.peer_character);
+            coop.ready[lan_side] = lobby.ready; coop.ready[1 - lan_side] = lobby.peer_ready;
+            coop.connected = {true, true}; coop.character_available = DarkwatchCharacterContentReady();
+            g_coop = true; g_lan = false;
+            // both READY: the host goes on to the chapters, the client waits
+            if (!lan_side && lobby.ready && lobby.peer_ready) { DarkwatchLanLobbyChoosing(true); g_lan_native = 1; }
+        }
+    }
+    if (g_lan_side.exchange(lan_side) != lan_side) {
+        for (auto& pressed : g_coop_pressed) pressed = 0;
+        // the button that gave READY, still down, must not press what the next window has under it
+        g_coop_released[0] = false; g_pad = 0; g_released = false; g_block_release = true;
+    }
     g_options = g_coop ? coop.owner : g_characters ? g_characters_owner.load() : state.options;
     g_subtitles_available = state.subtitles_available;
     bool visible = (state.route == GraphicsMenuRoute::Visual || g_controls || g_audio || g_characters || g_quit || g_lan || g_coop || g_pause_main) && !g_leave && !g_configuring;
@@ -1646,6 +1804,9 @@ void DarkwatchGraphicsUi(double fps) {
     }
     if (g_lan) {
         // Require the opening press to be released before accepting a choice, as in EXIT.
+        // A new page starts on its first button, not on the one that shares a name with the last pressed
+        static int shown_page = 0;
+        if (shown_page != g_lan_page) { shown_page = g_lan_page; g_lan_ready = false; }
         const bool ready_before = g_lan_ready;
         if (!just_opened && g_released && !io.MouseDown[0] &&
             !ImGui::IsKeyDown(ImGuiKey_Enter) && !ImGui::IsKeyDown(ImGuiKey_KeypadEnter) && !ImGui::IsKeyDown(ImGuiKey_Space) &&
@@ -1656,7 +1817,12 @@ void DarkwatchGraphicsUi(double fps) {
         DarkwatchLanStatus(phase, members, loading, failed);
         const bool back = ImGui::IsKeyPressed(ImGuiKey_Escape, false) || GamepadBack() ||
                           ImGui::IsMouseClicked(ImGuiMouseButton_Right);
-        auto line = [&](float y, const char* text) { ImGui::SetCursorPos({70 * scale, y * scale}); ImGui::TextUnformatted(text); };
+        auto line = [&](float y, const char* text) {
+            const float font = ImGui::GetCurrentWindow()->FontWindowScale, width = ImGui::CalcTextSize(text).x;
+            if (width > 630 * scale) ImGui::SetWindowFontScale(font * 630 * scale / width);
+            ImGui::SetCursorPos({70 * scale, y * scale}); ImGui::TextUnformatted(text);
+            ImGui::SetWindowFontScale(font);
+        };
         char text[128];
         ImGui::BeginDisabled(!g_lan_ready);
         if (g_lan_page == 0) {
@@ -1678,12 +1844,13 @@ void DarkwatchGraphicsUi(double fps) {
             // hosts on this Wi-Fi by profile name (the lobby beacon); the address field stays for a host it misses
             const auto hosts = darkwatch::lan::Hosts();
             line(105, language::Text(hosts.empty() ? "Searching for hosts on this Wi-Fi..." : "Choose the host:"));
+            static bool hosts_shown = false;  // the first host found takes the focus
             bool picked = false;
             for (size_t i = 0; i < hosts.size() && i < 3; ++i) {
                 ImGui::SetCursorPos({70 * scale, (140 + 44 * float(i)) * scale});
                 char label[96];
                 std::snprintf(label, sizeof(label), "%s   %s##lan_host%zu", hosts[i].name.c_str(), hosts[i].ip.c_str(), i);
-                if (focus && i == 0) { ImGui::SetKeyboardFocusHere(); GImGui->NavDisableHighlight = false; }
+                if (i == 0 && (focus || (g_lan_ready && !hosts_shown && !g_lan_typing))) { ImGui::SetKeyboardFocusHere(); GImGui->NavDisableHighlight = false; }
                 const bool chosen = std::strcmp(g_lan_ip, hosts[i].ip.c_str()) == 0;
                 if (chosen) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, .85f, .45f, 1));
                 if (ImGui::Button(label, {620 * scale, 38 * scale})) {
@@ -1696,7 +1863,7 @@ void DarkwatchGraphicsUi(double fps) {
             ImGui::TextUnformatted("IP:");
             ImGui::SameLine(120 * scale);
             ImGui::SetNextItemWidth(320 * scale);
-            if (focus && hosts.empty()) ImGui::SetKeyboardFocusHere();
+            if (g_lan_ready) hosts_shown = !hosts.empty();
             ImGui::InputText("##lan_ip", g_lan_ip, sizeof(g_lan_ip), ImGuiInputTextFlags_CharsDecimal);
             // the soft keyboard follows the field: a phone has no other way to type the address
             if (ImGui::GetIO().WantTextInput != g_lan_typing) {
@@ -1705,6 +1872,8 @@ void DarkwatchGraphicsUi(double fps) {
                 else SDL_StopTextInput(SDL_GetKeyboardFocus());
             }
             ImGui::SetCursorPos({180 * scale, 330 * scale});
+            // not the address field: that would open the phone's keyboard over the list
+            if (focus && hosts.empty()) { ImGui::SetKeyboardFocusHere(); GImGui->NavDisableHighlight = false; }
             const bool cancel = MenuButton("BACK", button);
             ImGui::SameLine(430 * scale);
             const bool connect = MenuButton("CONNECT", button) || picked;
@@ -1719,19 +1888,21 @@ void DarkwatchGraphicsUi(double fps) {
                 if (DarkwatchLanStart(2)) { g_lan_page = 2; g_lan_role = 2; }
             } else if (cancel || (back && !g_lan_typing)) g_lan_page = 0;
         } else {
+            const bool starting = DarkwatchLanStarting();
             const char* status =
                 failed ? "Connection failed. Check that both devices are on the same Wi-Fi." :
-                loading ? "Starting the campaign..." :
+                loading || starting ? "Starting the campaign..." :
                 phase == 1 ? "Creating the game..." :
                 phase == 2 ? "Searching for the host..." :
                 phase == 3 ? "Joining..." :
                 phase == 5 && members < 2 ? "Waiting for the second player..." :
                 phase == 5 && g_lan_role == 1 && DarkwatchLanStartRequested() ? "Player connected. Tap START." :
-                phase == 5 && g_lan_role == 2 ? "Connected. Waiting for the host to start..." :
+                phase == 5 && g_lan_role == 2 ? DarkwatchLanGetLobby().choosing ? "The host is choosing the chapter..." : "Connected. Waiting for the host to start..." :
                 phase == 5 ? "Both players in. Starting..." :
                 phase >= 7 ? "Leaving..." : "Starting the network...";
             line(110, language::Text(status));
-            std::snprintf(text, sizeof(text), "%s %u / 2", language::Text("PLAYERS:"), members);
+            // the game font has no "/" (it drew "?"): "1 OF 2", "1 DE 2"
+            std::snprintf(text, sizeof(text), "%s %u %s 2", language::Text("PLAYERS:"), members, language::Text("OF"));
             line(150, text);
             // who is who: the profile names, host first
             std::string me, peer;
@@ -1753,13 +1924,15 @@ void DarkwatchGraphicsUi(double fps) {
             // the host starts once the client is in; until then CANCEL alone
             const bool can_start = g_lan_role == 1 && phase == 5 && members >= 2 && !loading && DarkwatchLanStartRequested();
             ImGui::SetCursorPos({(can_start ? 180 : 275) * scale, 320 * scale});
-            if (focus || (can_start && !g_lan_start_shown)) { ImGui::SetKeyboardFocusHere(); GImGui->NavDisableHighlight = false; }
+            static bool done_shown = false;  // CANCEL became BACK: another button, so it needs the focus again
+            if (focus || (can_start && !g_lan_start_shown) || done != done_shown) { ImGui::SetKeyboardFocusHere(); GImGui->NavDisableHighlight = false; }
             g_lan_start_shown = can_start;
+            done_shown = done;
             bool start = false;
             if (can_start) { start = MenuButton("START", button); ImGui::SameLine(430 * scale); }
-            const bool cancel = MenuButton(done ? "BACK" : "CANCEL", button);
-            if (start) DarkwatchLanRequestStart();
-            if (cancel || back) {
+            const bool cancel = !starting && MenuButton(done ? "BACK" : "CANCEL", button);
+            if (start) DarkwatchLanLobbyOpen(true);
+            if (cancel || (back && !starting)) {
                 if (!done) DarkwatchLanCancel();
                 else { g_lan_page = 0; }
             }

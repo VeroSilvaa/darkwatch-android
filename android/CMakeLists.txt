@@ -149,3 +149,6 @@ target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang
                       vulkan android log z)
 # 16 KB pages, as Android 15 devices may have
 target_link_options(main PRIVATE -Wl,-z,max-page-size=16384)
+# The recompiled functions call each other directly: exported as they are, each of those calls went through the PLT
+# (12.6% of the game thread on a Galaxy A15). Their names stay exported, for the crash log.
+target_link_options(main PRIVATE -Wl,-Bsymbolic)

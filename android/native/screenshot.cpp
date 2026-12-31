@@ -3,6 +3,7 @@
 // screen's shape at up to 720 lines, as a PNG in /storage/emulated/0/Darkwatch/screenshots.
 #include "host.h"
 #include "common/lan_mode.h"
+#include "common/debug_tools.h"
 #include "app/app.h"
 #include "core/log.h"
 #include <zlib.h>
@@ -35,6 +36,9 @@ std::filesystem::path Dir() {
     return dir;
 }
 void Encode(std::vector<uint8_t> pixels, uint32_t w, uint32_t h, bool bgra, float aspect, double seconds) {
+    // a file "noshots" beside the logs folder turns them off (long emulator tests filled the disk with them)
+    std::error_code none;
+    if (kDebugTools && std::filesystem::exists(darkwatch::lan::LogDir().parent_path() / "noshots", none)) return;
     // the frame as the screen shows it: the game's picture stretched to the output's shape
     const uint32_t oh = std::min<uint32_t>(h, 720);
     const uint32_t ow = std::max<uint32_t>(1, uint32_t(float(oh) * aspect + 0.5f));

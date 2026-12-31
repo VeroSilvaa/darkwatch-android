@@ -487,9 +487,13 @@ int main(int, char**) {
         return 1;
     }
 
+    // Every pump queues SDL's poll sentinel, and on Android queueing any event wakes the wait that is about to begin:
+    // the wait never slept and this thread kept a whole core busy (97% on a Galaxy A15). Without the sentinel it
+    // sleeps; 4 ms keeps what SDL only polls (HIDAPI controllers) as quick as the game reads it, and a touch still wakes it.
+    SDL_SetEventEnabled(SDL_EVENT_POLL_SENTINEL, false);
     for (;;) {
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 100)) {
+        if (SDL_WaitEventTimeout(&e, 4)) {
             Dispatch(e);
             while (SDL_PollEvent(&e)) Dispatch(e);
         }

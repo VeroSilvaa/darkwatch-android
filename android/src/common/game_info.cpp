@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "common/debug_tools.h"
 #include "core/input.h"
 #include "common/graphics.h"
 #include "common/graphics_view.h"
@@ -293,6 +294,10 @@ const char* ReadMouseTarget(const X86Context& ctx, const uint8_t* base, unsigned
         !AimField(base, controller, 0x10, reference)) return "unreadable-owner";
     if (self != controller || uint64_t(controller) + 0xC != reference || reference != map) return "nonlocal";
     t.local = true;
+    if constexpr (kDebugTools) {   // android debug: the local player's movement state as it changes (0x420E50 jump, 0x4223A8 vampire jump)
+        static uint32_t last_state = 0;
+        if (t.vtable != last_state) { last_state = t.vtable; LOGI("jumpstate: %08X", t.vtable); }
+    }
     uint32_t rider = 0, mounted_camera = 0;
     if (AimField(base, t.owner, 0xC, rider) && ActiveVehicleCamera(base, rider, mounted_camera))
         return "mounted-camera";
