@@ -190,10 +190,11 @@ void DarkwatchOnlineCinematicSetNode(uint32_t id, uint32_t node) { if (id < node
 // android: after a cinematic the player who did not reach its trigger is brought to the one who did
 uint32_t DarkwatchOnlineCinematicRegroupDue() { const auto due = regroup_due; regroup_due = 0; return due; }
 
+namespace { void DropSkip(); }
 void DarkwatchOnlineCinematicDropHeld();
 void DarkwatchOnlineCinematicReset() {
     active = active_template = host_resource = 0; replay = invalid_reported = false; played = {}; node_for = {}; requested = {};
-    host_built = last_started = 0; regroup_due = 0; tails.clear(); ended_itself = false; natural_since = {}; DarkwatchOnlineCinematicDropHeld();
+    host_built = last_started = 0; regroup_due = 0; tails.clear(); ended_itself = false; natural_since = {}; DropSkip(); DarkwatchOnlineCinematicDropHeld();
 }
 bool DarkwatchOnlineCinematicResource(uint32_t id) { return id && id <= std::size(kCinematicResources); }
 
@@ -207,6 +208,7 @@ SkipClock::time_point skip_native{}, skip_asked{};
 bool skip_open = false, skip_shown = false, skip_ended = false;
 bool skipped_here = false;  // this phone's own button ended the current scene, cleanup included
 void SkipSceneBegins() { skip_native = {}; skipped_here = false; }
+void DropSkip() { SkipSceneBegins(); skip_open = skip_shown = skip_ended = false; }
 }
 // whether this phone's own button just skipped the scene now ending
 bool DarkwatchOnlineSkipPressed() {

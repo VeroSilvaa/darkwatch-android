@@ -912,7 +912,9 @@ void Step(const X86Context& ctx, uint8_t* base) {
                 if (profile_name.size() > 13) profile_name.resize(13);
                 // the title finds its player records by name (F983E): two peers with one name become one
                 // player, so the joining side always carries a mark of its own
+                // (a host called "Ana 2" would meet "Ana" joining as "Ana 2": that host carries one too)
                 if (probe.role == 2) profile_name += " 2";
+                else if (profile_name.size() > 2 && profile_name.ends_with(" 2")) profile_name += " 1";
                 std::lock_guard lock(probe.mutex);
                 probe.local_name = profile_name; probe.peer_name.clear();
             }
@@ -1238,6 +1240,37 @@ CAMPAIGN_DECISION(0002A359, 0x418F78, 3)
 CAMPAIGN_DECISION(0002A42E, 0x418F78, 4)
 CAMPAIGN_DECISION(0002A7FF, 0x418F78, 5)
 #undef CAMPAIGN_DECISION
+// An area that starts over frees the players and makes new ones; until the game's player list (4AC118 +10) is filled
+// again it holds the freed ones. An enemy looking for its targets in that moment (29949 copies the list) took a weak
+// reference to a freed player and the game closed (A15, 2027-01-01). The list is refilled first, or the look waits.
+namespace {
+bool PlayerListCurrent(const uint8_t* base) {
+    const auto manager = Word(base, 0x4AC118), list = Word(base, uint64_t(manager) + 0x14);
+    const auto records = Word(base, uint64_t(probe.game) + 0x54), total = Word(base, uint64_t(probe.game) + 0x44);
+    uint16_t cached = 0;
+    if (!manager || !Read(base, manager + 0x10, cached) || !cached) return true;  // not made yet, or empty: nothing to follow
+    if (cached > 2 || !Span(base, list, cached * 4) || !total || total > 2 || !Span(base, records, total * 0x130)) return false;
+    for (unsigned i = 0; i < cached; ++i) {
+        const auto actor = Word(base, list + i * 4);
+        bool live = false;
+        for (unsigned j = 0; j < total; ++j) live |= Word(base, records + j * 0x130 + 0x118) == actor;
+        const auto first = live && Span(base, actor, 0x9C) ? Word(base, actor + 0x84) : 1;  // its weak references
+        if (!live || (first && (!Span(base, first, 16) || Word(base, first + 4) != actor + 0x84))) return false;
+    }
+    return true;
+}
+}
+X86_EXTERN_FUNC(__imp__sub_00029949);
+X86_FUNC(sub_00029949) {
+    if (Enabled() && probe.campaign && probe.title_online && probe.phase == 5 && probe.game && !PlayerListCurrent(base)) {
+        RefreshCampaignPlayers(ctx, base, 0);
+        const bool current = PlayerListCurrent(base);
+        static unsigned noted = 0;
+        if (noted++ < 32) LOGI("lan: an enemy looked for a player who is gone: %s", current ? "list refilled" : "left for later");
+        if (!current) { ctx.esp += 4; return; }
+    }
+    __imp__sub_00029949(ctx, base);
+}
 bool DarkwatchOnlineCampaignEventContext(const X86Context& ctx, const uint8_t* base) {
     return (CampaignPlayerCache(ctx, base) || DarkwatchOnlineCampaignLoaded(ctx, base)) &&
         probe.session && Word(base, 0x4AF628) == probe.session;
@@ -1332,9 +1365,35 @@ X86_FUNC(sub_00215805) {
     // Destruction clears native actor references; rebuild before AI can read the raw cache.
     if (refresh) RefreshCampaignPlayers(ctx, base, actor);
 }
+// The health component is made without clearing the damage it keeps for the next blow (+130) and that blow's count (+134);
+// its first update does. Lazarus' second stage (M02) takes a blow of 900 out of 2000 from the scene that brings him in,
+// before that update: with what the memory held before added to it he died at birth, without the scene that ends the
+// level, and it never ended (A15, 2027-01-01).
+X86_EXTERN_FUNC(__imp__sub_000AB64F);
+X86_FUNC(sub_000AB64F) {
+    const auto health = ctx.ecx;
+    __imp__sub_000AB64F(ctx, base);
+    if (!Span(base, health, 0x160)) return;
+    std::memset(base + health + 0x130, 0, 8);
+}
+// The level ends by the scene a hit starts when it leaves Lazarus' second stage under a tenth of his health. A blow strong
+// enough to kill him from above that skipped the scene, and the level had no end: it leaves him a twentieth instead.
+static void SpareForLastScene(uint8_t* base, uint32_t health, uint32_t actor, uint32_t message) {
+    if (!Enabled() || !probe.campaign || probe.phase != 5 || !Span(base, health, 0x140) || !Span(base, actor, 0x9C) || !Span(base, message, 0x54)) return;
+    const auto token = Word(base, actor + 0x54);
+    constexpr char kName[] = "Scourge_v2_2ndPhase";
+    if (!Span(base, uint64_t(token) + 2, sizeof kName) || std::memcmp(base + token + 2, kName, sizeof kName)) return;
+    float has, most, blow;
+    std::memcpy(&has, base + health + 0x9C, 4); std::memcpy(&most, base + health + 0x30, 4); std::memcpy(&blow, base + message + 0xC, 4);
+    if (!(has > most * .1f) || blow < has) return;
+    const float left = has - most * .05f;
+    std::memcpy(base + message + 0xC, &left, 4);
+    LOGI("lan: a blow of %.0f to the boss with %.0f left: %.0f, so that his last scene comes", blow, has, left);
+}
 X86_FUNC(sub_000AC756) {
     const auto health = ctx.ecx, actor = Word(base, uint64_t(health) + 0xC);
     const auto message = Word(base, uint64_t(ctx.esp) + 4);
+    SpareForLastScene(base, health, actor, message);
     const auto name = ActorTokenHash(base, uint64_t(actor) + 0x50);
     const bool trace = Enabled() && probe.campaign && probe.loading && probe.phase == 5 &&
         probe.thread_bound && ctx.thread_handle == probe.thread && Span(base, health, 0x140) &&

@@ -55,6 +55,8 @@ X86_EXTERN_FUNC(__imp__sub_000F00DA);
 X86_EXTERN_FUNC(__imp__sub_000F017C);
 X86_EXTERN_FUNC(__imp__sub_000C3D10);
 X86_EXTERN_FUNC(__imp__sub_000C3BEC);
+X86_EXTERN_FUNC(__imp__sub_000CC96E);
+X86_EXTERN_FUNC(__imp__sub_000CCA2D);
 X86_EXTERN_FUNC(__imp__sub_000F5E7B);
 
 namespace {
@@ -2981,7 +2983,11 @@ void DarkwatchOnlineStoryTick(const X86Context& ctx, uint8_t* base) {
     DoorTick(ctx, base, host, now);
     RespawnTick(ctx, base, now);
     RespawnPauseTick(ctx, base, now);
-    if (host && story.host_request) {
+    // while the area starts over the other phone may be back first and already in its opening scene: started here too on a
+    // level still being put back, and again by this level's own script, the first left the screen black for good (M19).
+    // This level's own start is given its time
+    const bool starting_over = g_over_wait || now - g_over_at < kOverHold + std::chrono::seconds(3);
+    if (host && story.host_request && !starting_over) {
         // the client reached this cinematic's trigger first: the host runs it whole, anchored to the world node
         // the client's trigger named, and it reaches the client as the host's own would
         const auto id = story.host_request; story.host_request = 0;
@@ -3108,6 +3114,7 @@ void DarkwatchOnlineStoryTick(const X86Context& ctx, uint8_t* base) {
             return;
         }
         if (packet[6] == 0x10001 || packet[6] == 0x10002) {
+            if (packet[6] == 0x10001 && g_over_wait) return;  // as above: once this phone's level is back
             if (packet[6] == 0x10001) DarkwatchOnlineCinematicSetNode(packet[7], packet[9]);
             int skipped = 2;
             if (packet[6] == 0x10002 && packet[9] && !(skipped = DarkwatchOnlineSkipRemote())) return;
@@ -3407,7 +3414,6 @@ X86_FUNC(sub_0021FC19) {
         Queue(packet);
     }
 }
-// TRACE: how a thing lying around gets its network object (249DE1), and loses it (249DDC)
 X86_EXTERN_FUNC(__imp__sub_00249DE1);
 X86_FUNC(sub_00249DE1) {
     const auto part = ctx.ecx, actor = Word(base, uint64_t(part) + 0xC), making = Word(base, 0x4B8DC4), back = Word(base, ctx.esp);
@@ -3431,7 +3437,6 @@ X86_FUNC(sub_00249DDC) {
     }
     __imp__sub_00249DDC(ctx, base);
 }
-// TRACE: the other phone's network object arriving here (24A9D1 makes its actor)
 X86_EXTERN_FUNC(__imp__sub_0024A9D1);
 X86_FUNC(sub_0024A9D1) {
     const auto object = ctx.ecx, back = Word(base, ctx.esp);
@@ -3542,6 +3547,9 @@ X86_FUNC(sub_000C3D10) {
     g_over_running = DarkwatchOnlineCampaignReady(ctx, base);
     if (g_over_running) { g_over_at = Clock::now(); g_over_asked = 0; }
     __imp__sub_000C3D10(ctx, base);
+    // the scenes of the try before are gone with it: left as seen, the opening one of M02 did not play again and its end
+    // never put the second player on the horse
+    if (g_over_running) DarkwatchOnlineCinematicReset();
     g_over_running = false;
 }
 // "Yes" to the pause menu's restart: closes the menu and asks for the area to start over
@@ -3554,6 +3562,30 @@ X86_FUNC(sub_000F5E7B) {
     g_box_said.clear();  // starting over closes the other's box too
     ChoiceSend(kRestart, "Restart", "Restart", kFromStart); g_over_asked = kFromStart;
 }
+// Who stands on the place where one comes back (CCA2D looks around it, CC96E says who does not count: a dead partner).
+// Over LAN the body of the partner's copy stays where they got on a horse, while the copy rides away: in M02 that is the
+// spawn point itself, and the client who died in the chase was told "spawn point blocked" for good. The partner counts
+// only where they are seen.
+float g_spawn_place[3]{};
+X86_FUNC(sub_000CCA2D) {
+    const auto place = Word(base, uint64_t(ctx.esp) + 4);
+    if (Span(base, place, 12)) std::memcpy(g_spawn_place, base + place, 12);
+    __imp__sub_000CCA2D(ctx, base);
+}
+X86_FUNC(sub_000CC96E) {
+    const auto actor = Word(base, uint64_t(ctx.esp) + 4);
+    if (actor && DarkwatchOnlineCampaignReady(ctx, base) && (actor == Player(base, 0) || actor == Player(base, 1)) &&
+        !LocalPlayer(base, actor) && Span(base, actor + 0x40, 12)) {
+        float at[3]; std::memcpy(at, base + actor + 0x40, 12);
+        const float x = at[0] - g_spawn_place[0], y = at[1] - g_spawn_place[1], z = at[2] - g_spawn_place[2];
+        if (x * x + y * y + z * z > 9.0f) {
+            static unsigned noted = 0;
+            if (noted++ < 16) LOGI("lan: the other player's body left on the spawn point does not block it");
+            ctx.eax = (ctx.eax & ~255u) | 1; ctx.esp += 4; return;
+        }
+    }
+    __imp__sub_000CC96E(ctx, base);
+}
 X86_FUNC(sub_000C3BEC) {
     if (g_over_running) { g_over_wait = true; ctx.esp += 4; return; }  // OverTick
     __imp__sub_000C3BEC(ctx, base);
@@ -3562,6 +3594,8 @@ X86_FUNC(sub_000F017C) {
     g_pause_menu = false;
     __imp__sub_000F017C(ctx, base);
 }
+namespace { uint32_t g_ridden_pose = 0; }  // the name "HORSE" as the game keeps it, from this phone's own mount
+
 X86_FUNC(sub_00216560) {
     if (!story.replay) DarkwatchCoopTraceMessage(ctx, base);
     const auto message = Word(base, uint64_t(ctx.esp) + 4), event = Word(base, uint64_t(message) + 4);
@@ -3571,6 +3605,22 @@ X86_FUNC(sub_00216560) {
         if (noted++ < 64) LOGI("lan: message %X to no actor from %06X dropped", event, Word(base, ctx.esp));
         ctx.esp += 8;
         return;
+    }
+    if (event == 0x5E && Word(base, ctx.esp) == 0x213264 && RidingChapter(base) &&
+        (NamedActor(base, ctx.ecx, "Horse", HorseName(base, 0)) || NamedActor(base, ctx.ecx, "Horse", HorseName(base, 1)))) {
+        char pose[32]{};
+        if (CopyName(base, Word(base, message + 8), pose) && !std::strcmp(pose, "HORSE")) g_ridden_pose = Word(base, message + 8);
+    }
+    // The other player's copy, killed in the saddle, must not go limp (0x12): on that player's own phone the fall and the dragging are
+    // an animation (started in 216560 below), and a limp body hides it and stays over the saddle.
+    if (event == 0x12 && Word(base, ctx.esp) == 0xAD980 && RidingChapter(base) && TwoPlayers(base) &&
+        (ctx.ecx == Player(base, 0) || ctx.ecx == Player(base, 1)) && !LocalPlayer(base, ctx.ecx)) {
+        const auto movement = Component(base, ctx.ecx, 0x41F878, 0x320);
+        const auto horse = movement ? Word(base, movement + 0x180) : 0;
+        if (horse && (NamedActor(base, horse, "Horse", HorseName(base, 0)) || NamedActor(base, horse, "Horse", HorseName(base, 1)))) {
+            ctx.esp += 8;
+            return;
+        }
     }
     // debug: everything that hurts this phone's player: caller, the message's words (floats too) and the actors among them
     if (kDebugTools && (event == 0xB2 || event == 0x136) && ctx.ecx == TracePlayer(base, 0) && Span(base, message, 0x44)) {
@@ -3667,6 +3717,16 @@ X86_FUNC(sub_00216560) {
         g_mount_until = Clock::now() + std::chrono::seconds(60);
         LOGI("lan: the script's horse kept for the second player");
         ctx.esp += 8; return;
+    }
+    // Each player leaves the opening scene in their own time: the one still in it was put on the horse by the host's word,
+    // and the script at the end of their own copy then asked again, which takes a rider off the horse
+    if (!story.replay && event == 0x116 && RidingChapter(base) && Word(base, ctx.esp) == 0x8F1EB && Span(base, message, 12) &&
+        DarkwatchOnlineCharacterWireEnabled(ctx, base)) {
+        const auto movement = Component(base, Word(base, message + 8), 0x41F878, 0x320);
+        if (movement && ctx.ecx && Word(base, movement + 0x180) == ctx.ecx) {
+            LOGI("lan: the script puts a player on the horse they already ride: left as it is");
+            ctx.esp += 8; return;
+        }
     }
     if (!story.replay && event == 0x116 && RidingChapter(base) && !TrainRide(base) &&
         Span(base, message, 12) && Word(base, message) == 0x41E948 &&
@@ -3900,6 +3960,47 @@ X86_FUNC(sub_00216560) {
     const bool seated = event == 0x24 && !g_seats.empty() && SeatQuery(base, trigger_query_ret, asked);
     __imp__sub_00216560(ctx, base);
     if (event == 0x18E && (asked == Player(base, 0) || asked == Player(base, 1)) && asked) CarriedAnswer(base, asked, message);
+    // The body hangs from a bone of the horse, and it is the horse's half of the same animation that takes that bone to the ground. The
+    // player's own phone gives the animation (0x48) to both; over the network it comes for the player only.
+    if (event == 0x48 && asked && RidingChapter(base) && TwoPlayers(base) && (asked == Player(base, 0) || asked == Player(base, 1)) &&
+        !LocalPlayer(base, asked) && Span(base, message, 24) && ctx.esp >= 1024) {
+        char played[32]{};
+        const auto movement = Component(base, asked, 0x41F878, 0x320);
+        const auto horse = movement ? Word(base, movement + 0x180) : 0;
+        if (CopyName(base, Word(base, message + 8), played) && (std::strstr(played, "_HORSE_DIE") || std::strstr(played, "_HORSE_DRAG")) &&
+            horse && (NamedActor(base, horse, "Horse", HorseName(base, 0)) || NamedActor(base, horse, "Horse", HorseName(base, 1)))) {
+            // a message of its own, built as 213511 does: playing it uses up the reference to the rider that it carries
+            const uint32_t at = (ctx.esp - 512) & ~15u, token = at + 0x40, ref = at - 64;
+            std::array<uint8_t, 160> saved; std::memcpy(saved.data(), base + at - 80, saved.size());
+            const uint32_t name = Word(base, message + 8); std::memcpy(base + token, &name, 4);
+            X86Context call = ctx; call.esp = at - 128;
+            const auto seat = Component(base, horse, 0x41DA58, 0x1D4);
+            if (std::strstr(played, "_HORSE_DIE") && seat && Word(base, seat + 0x3C) == asked) {
+                // the state the horse gets when a player of this phone mounts it, and a copy's horse does not: without it the
+                // horse refuses the animation
+                if (g_ridden_pose) {
+                    const uint32_t pose[3]{0x41E948, 0x5E, g_ridden_pose};
+                    std::memcpy(base + at, pose, sizeof(pose));
+                    call.ecx = horse; kernel::CallGuest(call, 0x216560, {at});
+                }
+                // then the throw (76F6D, what 1F0 does on the dead player's phone less the fade of the screen): after the
+                // animation it would stop it
+                const bool replay = story.replay; story.replay = true;
+                call.ecx = seat; kernel::CallGuest(call, 0x76F6D, {});
+                story.replay = replay;
+                LOGI("lan: the other player died on the horse: dragged here too");
+            }
+            call.ecx = asked;
+            kernel::CallGuest(call, 0x216743, {ref});
+            std::memcpy(base + ref - 4, &token, 4);
+            call.esp = ref - 4; call.ecx = at;
+            kernel::CallGuest(call, 0xA8060, {});
+            call.esp = at - 128; call.ecx = horse;
+            kernel::CallGuest(call, 0x216560, {at});
+            call.ecx = at; kernel::CallGuest(call, 0xA1296, {});
+            std::memcpy(base + at - 80, saved.data(), saved.size());
+        }
+    }
     if (seated && Span(base, message, 20)) { const uint32_t yes = 1; std::memcpy(base + message + 8, &yes, 4); std::memcpy(base + message + 12, &yes, 4); }
     // item 5 (debug): the reticle asks its target for its team (0x10D, answer at +8); log what players answer
     if (kDebugTools && event == 0x10D && Span(base, message, 12) && (asked == Player(base, 0) || asked == Player(base, 1))) {
